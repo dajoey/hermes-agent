@@ -317,9 +317,21 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         except Exception:
             callback = None
         if callback is None:
-            # No human channel (script, cron, background thread): fail closed —
-            # auto-approving here would recreate the persistence vector.
-            return blocked.format(why=_NO_HUMAN)
+            # No human channel (script, cron, background thread, headless
+            # kanban worker): fail closed — auto-approving here would recreate
+            # the persistence vector. Say so plainly: this branch is reached
+            # instantly in a headless worker (cli.py leaves the approval
+            # callback unregistered in single-query mode), and the sanctioned
+            # route for a legitimately mandated edit is a reviewer card, not a
+            # retry.
+            why = _NO_HUMAN
+            if os.environ.get("HERMES_KANBAN_TASK", "").strip():
+                why = ("requires approval but there is no human channel in a "
+                       "headless worker. File a child card to the default lane "
+                       "carrying the exact target path, the full diff/content, and "
+                       "the sentence of your card's mandate that authorises the "
+                       "write; that lane reviews and applies it.")
+            return blocked.format(why=why)
         # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
         # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
         from tools.approval_context import _no_user_can_answer

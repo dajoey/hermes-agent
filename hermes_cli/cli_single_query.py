@@ -492,6 +492,19 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
     # full timeout. See #86878.
     os.environ["HERMES_SINGLE_QUERY_SESSION"] = "1"
     from hermes_cli.quiet_single_query import exit_single_query
+    # A -q run has no prompt_toolkit application to paint an approval panel.
+    # The constructor's _install_tool_callbacks() registered the interactive
+    # approval callback on this (main) thread anyway; a gate that calls it
+    # directly — the protected agent-instruction gate in
+    # tools/file_tools_write_guards.py — would block the full approvals.timeout
+    # on a queue nothing can answer, then report "timed out without a user
+    # response" as if a human had declined to answer. Drop it so those gates
+    # take their existing no-human-channel refusal instantly and truthfully.
+    # Same headless contract as the clarify callback (#94943). The
+    # dangerous-command gate is unaffected: it already treats single-query as
+    # non-interactive (approvals.single_query_mode).
+    from tools.terminal_tool import set_approval_callback
+    set_approval_callback(None)
     if os.environ.get("HERMES_KANBAN_TASK"):
         from tools.kanban_tools import register_current_worker_from_env
         if not register_current_worker_from_env():

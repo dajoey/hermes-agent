@@ -717,6 +717,34 @@ class TestProtectedInstructionFiles:
         assert res.get("error") and "BLOCKED" in res["error"]
         assert not target.exists()
 
+    def test_headless_kanban_worker_refusal_names_the_route(
+        self, tmp_path, monkeypatch
+    ):
+        """A headless kanban worker gets the no-channel refusal instantly,
+        and the text tells it the sanctioned path (a reviewer card) instead
+        of blaming a user who was never asked. Regression for the 60s
+        "timed out without a user response" burn (t_1903afc8)."""
+        import time
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test1234")
+        target = tmp_path / "SOUL.md"
+        t0 = time.monotonic()
+        res = self._write(target)
+        elapsed = time.monotonic() - t0
+        assert res.get("error") and "BLOCKED" in res["error"]
+        assert not target.exists()
+        assert elapsed < 5, f"headless refusal waited {elapsed:.1f}s"
+        assert "no human channel in a headless worker" in res["error"]
+        assert "child card to the default lane" in res["error"]
+        assert "timed out" not in res["error"]
+
+    def test_non_kanban_headless_keeps_generic_refusal(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        target = tmp_path / "SOUL.md"
+        res = self._write(target)
+        assert res.get("error") and "BLOCKED" in res["error"]
+        assert "no interactive user or gateway is present" in res["error"]
+        assert "headless worker" not in res["error"]
+
     def test_config_disabled_skips_gate(self, tmp_path, approvals, monkeypatch):
         import tools.file_tools_write_guards as ft
         monkeypatch.setattr(

@@ -299,7 +299,16 @@ class CLIChatTurnMixin:
         from agent.vault_backends.unlock import set_code_prompt_callback, set_save_login_prompt_callback, set_unlock_prompt_callback
         # terminal_tool callbacks are thread-local: run()'s registration is invisible here.
         set_sudo_password_callback(self._sudo_password_callback)
-        set_approval_callback(self._approval_callback)
+        # Single-query (-q) turns have no prompt_toolkit application, so the
+        # interactive approval panel can never be answered. Leave the
+        # per-thread slot empty: gates that call the callback directly
+        # (protected agent-instruction files) then fail closed instantly via
+        # their no-human-channel branch instead of burning approvals.timeout
+        # and misreporting the silence as a user timeout. Mirrors the clarify
+        # callback (#94943). Consent semantics are unchanged — a closed write
+        # stays closed.
+        if not getattr(self, "_single_query_mode", False):
+            set_approval_callback(self._approval_callback)
         set_secret_capture_callback(self._secret_capture_callback)
         set_unlock_prompt_callback(self._vault_unlock_callback)
         set_save_login_prompt_callback(self._vault_save_login_callback)
