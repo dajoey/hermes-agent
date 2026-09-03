@@ -240,6 +240,60 @@ _ENV_ASSIGN_LOWER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Positional-argument credentials: the secret is an ARGV token, not a
+# ``key=value`` pair, so every assignment-shaped pattern above misses it.
+# Real leak (dajoey homelab, 2026-09-03): ``sshpass -p '<pw>' ssh host``
+# reached ``messages.content`` verbatim via the compaction prune summary —
+# 843 plaintext copies across 25 state DBs before the purge, and the purge
+# has no way to stay clean while the writer is still open.
+#
+# Deliberately NARROW. Each alternative names a specific CLI flag that is
+# documented to take a credential as its argument, because a generic
+# "``-p`` followed by a token" rule would mangle ``mkdir -p /tmp/x``,
+# ``docker run -p 8080:80``, ``ssh -p 22``, ``cp -p``, ``tar -xzpf``.
+# The flag itself is preserved in the output so the command stays readable
+# and diagnosable; only the value is masked.
+#
+# Value guards (all three required, or a benign token gets mangled):
+#   1. ``(?<![\w./-])`` before the flag — must start an argv token, so
+#      ``--no-sshpass -p`` / ``/usr/bin/mysql -pfoo`` still work but a flag
+#      glued to a path fragment does not match.
+#   2. The value class excludes shell metacharacters ``$`` ``\`` and quotes,
+#      so ``curl -u "$USER:$PASS"`` (a variable reference, not a secret) and
+#      ``mysql -p"$PW"`` pass through untouched.
+#   3. ``mysql -p`` with NO attached value (interactive prompt) must not
+#      match, hence the mysql alternative consumes no separator — the value
+#      has to be glued to the flag, exactly as mysql itself requires.
+#
+# Each alternative consumes its OWN separator, because the separator is not
+# uniform: ``sshpass -p <pw>`` is space-separated while ``mysql -p<pw>`` is
+# attached, and conflating them either misses the first or mangles the
+# second's prompt form.
+_ARGV_CRED_FLAG = (
+    r"(?:sshpass\s+(?:-p\s+|--password[= ])"       # sshpass -p <pw> / --password=<pw>
+    r"|SSHPASS="                                   # sshpass -e env form
+    r"|mysql(?:dump|admin)?\s+(?:\S+\s+)*?-p"      # mysql -p<pw> — ATTACHED only
+    r"|--password[= ]"                             # generic long flag
+    r"|--pass[= ]"
+    r"|(?:curl|wget)\s+(?:\S+\s+)*?(?:-u|--user)\s+"  # curl -u user:pw
+    r"|smbclient\s+(?:\S+\s+)*?-U\s+"              # smbclient -U user%pw
+    r"|mosquitto_(?:pub|sub)\s+(?:\S+\s+)*?(?:-P|--pw)\s+"
+    r")"
+)
+# Value: quoted or bare, no shell-expansion characters (see guard 2 above).
+_ARGV_CRED_RE = re.compile(
+    r"(?<![\w./-])(?P<flag>" + _ARGV_CRED_FLAG + r")"
+    r"(?P<q>['\"]?)"
+    r"(?P<val>[^\s'\"$\\`]{1,200})"
+    r"(?P=q)",
+)
+# Linear pre-gate so the (backtrack-capable) sub above is skipped entirely on
+# text that cannot possibly match — same rationale as _CFG_SECRET_WORD_RE.
+_ARGV_CRED_HINT_RE = re.compile(
+    r"sshpass|SSHPASS=|mysql|--password|--pass\b|--user|curl|wget|smbclient|mosquitto_",
+    re.IGNORECASE,
+)
+
 # Lowercase / dotted config-file keys (``spring.datasource.password=x``,
 # line-start ``password=x``). Carve-outs vs prose/code/URLs: values stop at
 # whitespace AND ``&`` (form bodies go pair-by-pair via _redact_form_body);
@@ -963,6 +1017,29 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         text = _ZHIPU_API_KEY_RE.sub(lambda m: _zhipu_sub(m.group(1)), text)
 
     if not code_file:
+        # Positional-argument credentials: ``sshpass -p '<pw>' ssh host``,
+        # ``curl -u user:<pw>``, ``mysql -p<pw>``. These carry the secret as
+        # an argv token with no ``=``, so none of the assignment-shaped
+        # patterns below can see them. Gated behind a cheap linear keyword
+        # scan (see _ARGV_CRED_HINT_RE) so secret-free text skips the sub.
+        #
+        # Deliberately NOT applied to ``code_file``/``file_read`` content: a
+        # shell script legitimately containing one of these lines must round
+        # trip byte-identically, or an agent that reads and rewrites it
+        # corrupts the real credential into ``***`` (the #35519 failure mode).
+        # The leak this closes is on the log/tool-output/compaction side.
+        if _ARGV_CRED_HINT_RE.search(text):
+            text = _ARGV_CRED_RE.sub(
+                # Full ``***``, NOT _mask_token's head/tail mask. That mask
+                # exists so a prefixed API key stays identifiable
+                # (``ghp_S1...Pn2T``) — the head is a type marker, not secret.
+                # An argv credential is a bare password: its first 6 chars are
+                # pure secret and carry no diagnostic value, and _mask_token
+                # would expose 10 of an 18-char password. The flag is kept so
+                # the command remains readable.
+                lambda m: f"{m.group('flag')}{m.group('q')}***{m.group('q')}",
+                text,
+            )
         text = _redact_assignments(text, mask_nonreusable=file_read)
 
     if "uthorization" in text or "UTHORIZATION" in text:  # cheapest gate over every casing
