@@ -3204,7 +3204,19 @@ class ContextCompressor(
             _skill = _json_dict(tool_args).get("name", "")
             if isinstance(_skill, str) and _skill.lower() in protected_skills:
                 return False
-        result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content)}
+        summary = _summarize_tool_result(tool_name, tool_args, content)
+        # The summary embeds the first 80 chars of the tool's arguments
+        # (``[terminal] ran `<cmd>` -> exit 0``) and REPLACES the message
+        # content in the persisted store — so an argv credential in the
+        # command lands verbatim in ``messages.content`` and is replayed
+        # on every session resume. Measured on this fleet 2026-09-03:
+        # that is the path that put a plaintext SSH password into 25
+        # state DBs. The raw ``tool_calls`` copy stays unredacted by
+        # deliberate upstream design (replay correctness, #43083); this
+        # derived copy has no such constraint — nothing replays FROM it,
+        # it is a human/summarizer-facing description.
+        summary = _redact_compaction_text(summary)
+        result[idx] = {**msg, "content": summary}
         return True
 
     def _tail_soft_ceiling(self, token_budget: int) -> int:
