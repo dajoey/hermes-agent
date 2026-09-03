@@ -312,6 +312,16 @@ def decompose_task(
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+    # Triage tasks parked by the unblock-loop breaker must stay parked for a
+    # human decision. Auto-decomposing them would restart the loop (#31363).
+    with kbc.connect_closing() as conn:
+        events = kb.list_events(conn, task_id)
+    if any(e.kind == "block_loop_detected" for e in events):
+        return DecomposeOutcome(
+            task_id,
+            False,
+            "task is parked in triage by the block-loop guard; auto-decomposition skipped",
+        )
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
