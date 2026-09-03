@@ -1,0 +1,5 @@
+name: venice
+kind: model-provider
+version: 1.0.0
+description: Venice AI — Privacy-focused OpenAI-compatible inference provider
+author: Joey / Hermes
