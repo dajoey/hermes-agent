@@ -143,6 +143,7 @@ POST /v1/runs/{id}/resolve-unknown Acknowledge an exact restart-unknown admissio
 POST /v1/runs/{id}/stop          Interrupt the run
 GET  /v1/capabilities            Machine-readable feature flags
 GET  /v1/models                  Lists hermes-agent
+GET  /api/executions             Cron run history (?job_id=, ?limit=, ?before_claimed_at=)
 GET  /api/model/options          Provider-aware picker inventory
 GET  /health, /health/detailed
 ```

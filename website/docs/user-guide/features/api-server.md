@@ -712,6 +712,41 @@ Resume a previously paused job.
 
 Trigger the job to run immediately, out of schedule.
 
+### GET /api/executions
+
+List cron **run history** — the durable ledger of every execution attempt, newest first. `/api/jobs` only embeds each job's single `latest_execution`; this is the endpoint for an activity/history view.
+
+Query parameters:
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `job_id` | *(all jobs)* | Filter to one job. Must be a 12-character hex job id; anything else is a `400`. |
+| `limit` | `50` | `1`–`500`. Out-of-range or non-integer values are a `400` (they are not silently clamped). |
+| `before_claimed_at` | *(newest)* | Cursor. Pass the last row's `claimed_at` to fetch the next older page. |
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "e40a9b7ce3fb45ebabf9dd3de210c2d6",
+      "job_id": "7cf0f90179ef",
+      "status": "completed",
+      "source": "builtin",
+      "claimed_at": "2026-09-03T19:09:29.276917-04:00",
+      "started_at": "2026-09-03T19:09:29.475816-04:00",
+      "finished_at": "2026-09-03T19:09:29.559635-04:00",
+      "error": null
+    }
+  ],
+  "pagination": { "limit": 50, "before_claimed_at": null, "returned": 1 }
+}
+```
+
+`status` is one of `claimed`, `running`, `completed`, `failed`, or `unknown` (`unknown` means the owning process died before writing a terminal state, so whether side effects ran is not known). `source` records what triggered the attempt. `started_at` / `finished_at` are `null` until the attempt reaches that stage, and `error` carries redacted failure text on a `failed` row.
+
+The ledger's owner-process bookkeeping (`pid`, `process_id`, handoff fields) is internal to crash recovery and is deliberately **not** published.
+
 ## Sessions API (session control over REST)
 
 External UIs can manage Hermes sessions over REST without standing up the dashboard. All endpoints are gated by `API_SERVER_KEY` and live under `/api/sessions/*`.

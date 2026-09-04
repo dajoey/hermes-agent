@@ -902,10 +902,12 @@ try:
     from cron.scheduler import (
         CronSchedulerRegistrationError as _CronSchedulerRegistrationError,
         create_job_with_scheduler_registration as _cron_create)
+    from cron.executions import list_executions as _cron_list_executions
     _CRON_AVAILABLE = True
 except ImportError:
     _cron_list = _cron_get = _cron_create = _cron_update = None
     _cron_remove = _cron_pause = _cron_resume = _cron_trigger = None
+    _cron_list_executions = None
 
     class _CronSchedulerRegistrationError(RuntimeError):
         pass
@@ -1598,7 +1600,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("DELETE", "/api/jobs/{job_id}", self._handle_delete_job),
             ("POST", "/api/jobs/{job_id}/pause", self._handle_pause_job),
             ("POST", "/api/jobs/{job_id}/resume", self._handle_resume_job),
-            ("POST", "/api/jobs/{job_id}/run", self._handle_run_job)]
+            ("POST", "/api/jobs/{job_id}/run", self._handle_run_job),
+            ("GET", "/api/executions", self._handle_list_executions)]
         routes.extend(_room_grants._http_routes(self))
         routes.extend(_api_runs._http_routes(self))
         if _CRON_AVAILABLE:
@@ -3466,6 +3469,108 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 extra_prompt = extra_prompt or None
         return self._job_response(
             lambda jid: _cron_trigger(jid, extra_prompt=extra_prompt), job_id, notify=False)
+
+    # Fields of an execution row that are safe to publish over HTTP. The
+    # ledger row also carries owner-process bookkeeping (process_id, pid,
+    # process_started_at, handoff_pending, handoff_started_at) that exists
+    # only for crash recovery — it is internal, so the REST projection drops
+    # it rather than leaking host PIDs to every API client.
+    _EXECUTION_PUBLIC_FIELDS = (
+        "id", "job_id", "status", "source",
+        "claimed_at", "started_at", "finished_at", "error",
+    )
+    _EXECUTIONS_DEFAULT_LIMIT = 50
+    _EXECUTIONS_MAX_LIMIT = 500
+    # Cursor is an ISO-8601 claimed_at echoed back from a previous page.
+    _MAX_CURSOR_LENGTH = 64
+
+    @classmethod
+    def _public_execution(cls, row: dict[str, Any]) -> dict[str, Any]:
+        """Project one ledger row to the published field set.
+
+        ``error`` is stored failure text that can quote whatever the job's
+        transport said — run it through the same redactor every other
+        API-bound error string goes through before it crosses the boundary.
+        """
+        out = {key: row.get(key) for key in cls._EXECUTION_PUBLIC_FIELDS}
+        if out.get("error") is not None:
+            out["error"] = _redact_api_error_text(out["error"])
+        return out
+
+    async def _handle_list_executions(self, request: web.Request) -> web.Response:
+        """GET /api/executions — cron run history, newest first.
+
+        Query: ``job_id`` (filter), ``limit`` (1..500, default 50),
+        ``before_claimed_at`` (cursor — pass the last row's ``claimed_at``
+        to fetch the next older page).
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        cron_err = self._check_jobs_available()
+        if cron_err:
+            return cron_err
+
+        job_id = request.query.get("job_id")
+        if job_id is not None:
+            job_id = job_id.strip()
+            if not self._JOB_ID_RE.fullmatch(job_id):
+                logger.warning(
+                    "Executions API rejected invalid job_id %r: %s",
+                    job_id,
+                    self._request_audit_log_suffix(request),
+                )
+                return web.json_response(
+                    {"error": "Invalid job ID format"}, status=400,
+                )
+
+        raw_limit = request.query.get("limit")
+        limit = self._EXECUTIONS_DEFAULT_LIMIT
+        if raw_limit is not None and raw_limit.strip() != "":
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                return web.json_response(
+                    {"error": "Limit must be an integer"}, status=400,
+                )
+            if limit < 1 or limit > self._EXECUTIONS_MAX_LIMIT:
+                return web.json_response(
+                    {"error": f"Limit must be between 1 and {self._EXECUTIONS_MAX_LIMIT}"},
+                    status=400,
+                )
+
+        cursor = request.query.get("before_claimed_at")
+        if cursor is not None:
+            cursor = cursor.strip()
+            if not cursor:
+                cursor = None
+            elif len(cursor) > self._MAX_CURSOR_LENGTH:
+                return web.json_response(
+                    {"error": f"before_claimed_at must be ≤ {self._MAX_CURSOR_LENGTH} characters"},
+                    status=400,
+                )
+
+        try:
+            # Ledger reads hit SQLite; keep that blocking I/O off the event
+            # loop so a busy WAL can't stall every other adapter on it.
+            rows = await asyncio.to_thread(
+                _cron_list_executions,
+                job_id=job_id,
+                limit=limit,
+                before_claimed_at=cursor,
+            )
+            data = [self._public_execution(row) for row in rows]
+            return web.json_response({
+                "object": "list",
+                "data": data,
+                "pagination": {
+                    "limit": limit,
+                    "before_claimed_at": cursor,
+                    "returned": len(data),
+                },
+            })
+        except Exception as e:
+            return web.json_response({"error": _redact_api_error_text(e)}, status=500)
 
     async def _handle_cron_fire(self, request: web.Request) -> web.Response:
         """POST /api/cron/fire — Chronos fire webhook (NAS -> agent), authenticated by a
