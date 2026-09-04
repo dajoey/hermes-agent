@@ -240,7 +240,9 @@ def _initialize_run_state(self, *, store_factory) -> None:
 
 def _http_routes(self) -> list[tuple[str, str, Any]]:
     return [
-        ("POST", "/v1/runs", self._handle_runs), ("GET", "/v1/runs/{run_id}", self._handle_get_run),
+        ("POST", "/v1/runs", self._handle_runs),
+        ("GET", "/v1/runs", self._handle_list_runs),
+        ("GET", "/v1/runs/{run_id}", self._handle_get_run),
         ("GET", "/v1/runs/{run_id}/events", self._handle_run_events),
         ("POST", "/v1/runs/{run_id}/approval", self._handle_run_approval),
         ("POST", "/v1/runs/{run_id}/clarify", self._handle_run_clarify),
@@ -407,6 +409,26 @@ def _owner_alive(owner_pid: int, owner_started: int) -> bool:
         return False
 
 
+def _settle_durable_run_record(self, run_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Return a durable record's status, failing a dead owner's run closed.
+
+    A non-terminal row whose owner process is gone can never settle itself,
+    so it is durably marked ``interrupted`` here rather than being reported
+    as live. Shared by the single-run status route and the list route so
+    both cannot drift.
+    """
+    status = dict(record["status"])
+    if status.get("status") in TERMINAL_STATUSES:
+        return status
+    if _owner_alive(int(record.get("owner_pid") or 0), int(record.get("owner_started") or 0)):
+        return status
+    status.update(
+        status="interrupted", error="The gateway restarted before this run settled.",
+        last_event="run.interrupted", updated_at=time.time())
+    self._run_idempotency_store.update_status(run_id, status)
+    return status
+
+
 def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, Any] | None:
     """Hydrate a scoped run status and fail stale owners closed."""
     from gateway.platforms.api_server_authority_runs import run_projection
@@ -428,17 +450,149 @@ def _durable_run_status(self, request: web.Request, run_id: str) -> dict[str, An
         scope, run_id, retention_until=_room_retention_until(request))
     if record is None:
         return None
-    status = dict(record["status"])
-    if status.get("status") not in TERMINAL_STATUSES and not _owner_alive(
-        int(record.get("owner_pid") or 0), int(record.get("owner_started") or 0)):
-        status.update(
-            status="interrupted", error="The gateway restarted before this run settled.",
-            last_event="run.interrupted", updated_at=time.time())
-        self._run_idempotency_store.update_status(run_id, status)
+    status = _settle_durable_run_record(self, run_id, record)
     self._run_statuses[run_id] = status
     self._run_idempotency_ids.add(run_id)
     self._run_owners[run_id] = scope
     return status
+
+
+_RUN_LIST_DEFAULT_LIMIT = 50
+_RUN_LIST_MAX_LIMIT = 200
+
+
+def _parse_run_list_flag(raw: str | None, *, allow_all: bool) -> bool | None:
+    """Parse a list-filter query flag; ``None`` means the value is invalid."""
+    value = (raw or "").strip().lower()
+    if value in {"true", "1", "yes", "on"}:
+        return True
+    if value in {"false", "0", "no", "off"} or (allow_all and value == "all"):
+        return False
+    return None
+
+
+async def _handle_list_runs(
+    self,
+    request: web.Request,
+    *,
+    _api_server,
+) -> web.Response:
+    """GET /v1/runs — enumerate runs visible to the caller's own scope.
+
+    Query params:
+      ``active``            ``true`` -> non-terminal runs only; ``all``/
+                            ``false`` (default) -> every retained run.
+      ``pending_approvals`` ``true`` -> only runs blocked on an approval.
+      ``limit``             1..200, default 50.
+
+    The scope is derived from the caller's credentials, never from the
+    request: a client-supplied ``scope`` would let one room grant read
+    another's runs, so it is deliberately unsupported.
+    """
+    _openai_error = _api_server._openai_error
+
+    auth_err = self._check_run_auth(request, permission="status")
+    if auth_err:
+        return auth_err
+
+    active_only = _parse_run_list_flag(
+        request.query.get("active", "all"), allow_all=True
+    )
+    if active_only is None:
+        return web.json_response(
+            _openai_error(
+                "'active' must be one of: true, false, all",
+                param="active",
+                code="invalid_run_list_filter",
+            ),
+            status=400,
+        )
+    approvals_only = _parse_run_list_flag(
+        request.query.get("pending_approvals", "false"), allow_all=False
+    )
+    if approvals_only is None:
+        return web.json_response(
+            _openai_error(
+                "'pending_approvals' must be true or false",
+                param="pending_approvals",
+                code="invalid_run_list_filter",
+            ),
+            status=400,
+        )
+    raw_limit = request.query.get("limit")
+    if raw_limit is None or raw_limit.strip() == "":
+        limit = _RUN_LIST_DEFAULT_LIMIT
+    else:
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            limit = 0
+        if limit < 1 or limit > _RUN_LIST_MAX_LIMIT:
+            return web.json_response(
+                _openai_error(
+                    f"'limit' must be an integer between 1 and {_RUN_LIST_MAX_LIMIT}",
+                    param="limit",
+                    code="invalid_run_list_limit",
+                ),
+                status=400,
+            )
+
+    scope = self._run_idempotency_scope(request)
+
+    # In-process runs first: they are the freshest view, and a run started
+    # without an Idempotency-Key exists ONLY here. An in-memory status with
+    # no owner stamp is an unanswered authorization question, so it is
+    # skipped rather than admitted (same fail-closed rule as
+    # ``_request_owns_run``).
+    merged: dict[str, dict[str, Any]] = {}
+    for run_id, status in list(self._run_statuses.items()):
+        if self._run_owners.get(run_id) != scope:
+            continue
+        if isinstance(status, dict):
+            merged[run_id] = dict(status)
+
+    try:
+        durable = self._run_idempotency_store.list_runs(scope)
+    except Exception:
+        logger.exception("[api_server] failed to enumerate durable runs")
+        durable = []
+    for record in durable:
+        run_id = str(record.get("run_id") or "")
+        if not run_id or run_id in merged:
+            continue
+        merged[run_id] = _settle_durable_run_record(self, run_id, record)
+
+    rows = [
+        status
+        for status in merged.values()
+        if not (active_only and status.get("status") in TERMINAL_STATUSES)
+        and not (approvals_only and status.get("status") != "waiting_for_approval")
+    ]
+    rows.sort(
+        key=lambda status: (
+            float(status.get("updated_at") or 0),
+            str(status.get("run_id") or ""),
+        ),
+        reverse=True,
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
+    return web.json_response(
+        {
+            "object": "list",
+            "data": rows,
+            "has_more": has_more,
+            # Pointers into ``data`` — the full approval payload rides on
+            # each run's own ``approval`` field, so this stays a cheap
+            # "what needs me right now" index for dashboards.
+            "pending_approvals": [
+                str(status.get("run_id") or "")
+                for status in rows
+                if status.get("status") == "waiting_for_approval"
+            ],
+        }
+    )
 
 
 def _resolve_conversation_history(

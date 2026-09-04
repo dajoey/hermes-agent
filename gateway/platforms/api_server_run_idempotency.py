@@ -201,6 +201,51 @@ class RunIdempotencyStore:
             return None
         return {k: v for k, v in _record(None, *row).items() if k != "run_id"}
 
+    def list_runs(self, scope: str, *, row_limit: int = 500) -> list[dict[str, Any]]:
+        """Return every durable run record in *scope*, newest update first.
+
+        Enumeration for ``GET /v1/runs``. Deliberately does NOT extend
+        retention: listing is a read, and a room grant that acts on one of
+        these runs re-enters through the per-run surfaces
+        (``status_for_run`` / ``extend_retention``) which do extend it.
+        Widening a whole scope's recovery horizon on a poll would keep
+        settled runs alive for as long as a dashboard stays open.
+
+        Terminal-status filtering is the caller's job: a stored
+        non-terminal row whose owner process is gone is really
+        ``interrupted``, and that liveness check lives in the adapter.
+        """
+        row_limit = max(1, min(int(row_limit or 0) or 500, 5000))
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._prune_stale_terminal_locked(now)
+                rows = self._conn.execute(
+                    "SELECT run_id, status_json, owner_pid, owner_started, updated_at "
+                    "FROM run_idempotency WHERE scope=? "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (scope, row_limit),
+                ).fetchall()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                record = _record(*row)
+            except Exception:
+                logger.debug(
+                    "Skipping run idempotency row with unreadable status_json",
+                    exc_info=True,
+                )
+                continue
+            if not isinstance(record.get("status"), dict):
+                continue
+            records.append(record)
+        return records
+
     def extend_retention(self, scope: str, run_id: str, until: float) -> bool:
         """Persist the latest verified recovery horizon for an active grant."""
         checked_until = max(0.0, float(until or 0))
