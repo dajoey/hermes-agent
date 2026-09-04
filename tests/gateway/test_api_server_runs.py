@@ -102,6 +102,7 @@ def _create_runs_app(adapter: APIServerAdapter) -> web.Application:
         "/v1/room-members/grants/revoke",
         adapter._handle_room_member_grant_revoke,
     )
+    app.router.add_get("/v1/runs", adapter._handle_list_runs)
     app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
     app.router.add_post("/v1/runs/{run_id}/approval", adapter._handle_run_approval)
@@ -593,6 +594,179 @@ class TestRunStatus:
                     "input_tokens": 100, "output_tokens": 5, "total_tokens": 105,
                     "cache_read_tokens": 84, "cache_write_tokens": 11,
                 }
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/runs — enumerate runs + pending approvals
+# ---------------------------------------------------------------------------
+
+
+class TestListRuns:
+    """The Activity-tab feed: enumerate runs without knowing a run_id."""
+
+    @pytest.mark.asyncio
+    async def test_list_returns_owned_runs_newest_first(self, adapter):
+        app = _create_runs_app(adapter)
+        for run_id, status, updated in (
+            ("run_old", "completed", 100.0),
+            ("run_new", "running", 300.0),
+            ("run_mid", "waiting_for_approval", 200.0),
+        ):
+            _claim_run(adapter, run_id)
+            adapter._set_run_status(run_id, status)
+            adapter._run_statuses[run_id]["updated_at"] = updated
+
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.get("/v1/runs")).json()
+
+        assert body["object"] == "list"
+        assert [row["run_id"] for row in body["data"]] == [
+            "run_new",
+            "run_mid",
+            "run_old",
+        ]
+        assert body["pending_approvals"] == ["run_mid"]
+        assert body["has_more"] is False
+
+    @pytest.mark.asyncio
+    async def test_active_filter_drops_terminal_runs(self, adapter):
+        app = _create_runs_app(adapter)
+        for run_id, status in (
+            ("run_live", "running"),
+            ("run_done", "completed"),
+            ("run_dead", "interrupted"),
+            ("run_stop", "cancelled"),
+            ("run_fail", "failed"),
+        ):
+            _claim_run(adapter, run_id)
+            adapter._set_run_status(run_id, status)
+
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.get("/v1/runs?active=true")).json()
+            all_body = await (await cli.get("/v1/runs?active=all")).json()
+
+        assert [row["run_id"] for row in body["data"]] == ["run_live"]
+        assert len(all_body["data"]) == 5
+
+    @pytest.mark.asyncio
+    async def test_pending_approvals_filter_and_index(self, adapter):
+        app = _create_runs_app(adapter)
+        _claim_run(adapter, "run_busy")
+        adapter._set_run_status("run_busy", "running")
+        _claim_run(adapter, "run_gate")
+        adapter._set_run_status(
+            "run_gate",
+            "waiting_for_approval",
+            approval={"command": "systemctl restart caddy", "tool": "terminal"},
+        )
+
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.get("/v1/runs?pending_approvals=true")).json()
+
+        assert [row["run_id"] for row in body["data"]] == ["run_gate"]
+        assert body["pending_approvals"] == ["run_gate"]
+        # The approval payload rides on the run itself so a client can render
+        # the prompt without a second round-trip.
+        assert body["data"][0]["approval"]["tool"] == "terminal"
+
+    @pytest.mark.asyncio
+    async def test_limit_bounds_and_has_more(self, adapter):
+        app = _create_runs_app(adapter)
+        for i in range(4):
+            run_id = f"run_{i}"
+            _claim_run(adapter, run_id)
+            adapter._set_run_status(run_id, "running")
+            adapter._run_statuses[run_id]["updated_at"] = float(i)
+
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.get("/v1/runs?limit=2")).json()
+            bad_limit = await cli.get("/v1/runs?limit=0")
+            bad_flag = await cli.get("/v1/runs?active=maybe")
+
+        assert [row["run_id"] for row in body["data"]] == ["run_3", "run_2"]
+        assert body["has_more"] is True
+        assert (bad_limit.status, bad_flag.status) == (400, 400)
+
+    @pytest.mark.asyncio
+    async def test_unstamped_and_foreign_runs_are_not_listed(self, adapter):
+        """Same fail-closed boundary as GET /v1/runs/{id}: no owner, no listing."""
+        app = _create_runs_app(adapter)
+        adapter._set_run_status("run_unstamped", "running")
+        adapter._run_owners["run_foreign"] = "some-other-scope"
+        adapter._set_run_status("run_foreign", "running")
+        _claim_run(adapter, "run_mine")
+        adapter._set_run_status("run_mine", "running")
+
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.get("/v1/runs")).json()
+
+        assert [row["run_id"] for row in body["data"]] == ["run_mine"]
+
+    @pytest.mark.asyncio
+    async def test_list_requires_auth(self, auth_adapter):
+        app = _create_runs_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            unauth = await cli.get("/v1/runs")
+            ok = await cli.get(
+                "/v1/runs", headers={"Authorization": "Bearer sk-secret"}
+            )
+        assert (unauth.status, ok.status) == (401, 200)
+
+    @pytest.mark.asyncio
+    async def test_durable_run_with_dead_owner_lists_as_interrupted(self, adapter):
+        """A gateway restart must not leave phantom 'live' rows in the feed."""
+        app = _create_runs_app(adapter)
+        request = MagicMock()
+        request.headers = {}
+        scope = adapter._run_idempotency_scope(request)
+        adapter._run_idempotency_store.reserve(
+            scope,
+            "key-1",
+            "fingerprint-1",
+            "run_orphan",
+            {
+                "object": "hermes.run",
+                "run_id": "run_orphan",
+                "status": "running",
+                "updated_at": time.time(),
+            },
+            # PID 0 can never be alive, so the owner-liveness check fails.
+            owner_pid=0,
+            owner_started=0,
+        )
+
+        async with TestClient(TestServer(app)) as cli:
+            listed = await (await cli.get("/v1/runs")).json()
+            active = await (await cli.get("/v1/runs?active=true")).json()
+
+        (row,) = listed["data"]
+        assert (row["run_id"], row["status"]) == ("run_orphan", "interrupted")
+        assert active["data"] == []
+        # The correction is durable, not just a display-time patch.
+        stored = adapter._run_idempotency_store.status_for_run(scope, "run_orphan")
+        assert stored["status"]["status"] == "interrupted"
+
+    @pytest.mark.asyncio
+    async def test_durable_rows_are_scoped_to_the_caller(self, adapter):
+        app = _create_runs_app(adapter)
+        adapter._run_idempotency_store.reserve(
+            "someone-elses-scope",
+            "key-2",
+            "fingerprint-2",
+            "run_theirs",
+            {
+                "object": "hermes.run",
+                "run_id": "run_theirs",
+                "status": "running",
+                "updated_at": time.time(),
+            },
+            owner_pid=0,
+        )
+
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.get("/v1/runs")).json()
+
+        assert body["data"] == []
 
 
 # ---------------------------------------------------------------------------
