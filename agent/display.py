@@ -324,12 +324,52 @@ def _read_file_line_label(args: dict) -> str:
     return f"L{offset}-{offset + limit - 1}" if isinstance(limit, int) and limit > 1 else f"L{offset}"
 
 
+# Tools whose named argument is free text that routinely carries a live
+# credential into the preview/progress line. Mapped tool -> arg name; the
+# value is run through redact_sensitive_text in
+# redact_tool_args_for_display before it reaches any display surface.
+#
+# Scope note: this covers the ARG echo only. Tool OUTPUT already goes
+# through redact_terminal_output. Anything not listed here either takes no
+# free-text arg (paths, refs, ids) or is handled by its own branch
+# (``browser_type``, which forces redaction).
+_CREDENTIAL_BEARING_ARG = {
+    "terminal": "command",
+    "execute_code": "code",
+    "browser_exec": "code",
+    "process_manage": "data",
+}
+
+
 def redact_tool_args_for_display(tool_name: str, args: dict | None) -> dict | None:
-    """Return a copy of tool args safe for logs/progress UI (masks ``browser_type`` secrets)."""
+    """Return a copy of tool args safe for logs/progress UI.
+
+    ``browser_type``'s ``text`` is force-masked; every tool in
+    ``_CREDENTIAL_BEARING_ARG`` additionally gets its free-text argument run
+    through the same secret-pattern redactor used for logs, so a credential
+    in e.g. ``terminal.command`` never reaches the preview line.
+
+    Rationale (secops kanban t_805a3363, 2026-09-06): a byte-exact comparison
+    of 92 live Infisical secret values against all 921 kanban worker logs
+    found 11 authenticators present verbatim, and 92 of the 105 occurrences
+    (88%) came from the tool-preview line, not from tool OUTPUT. Output was
+    already covered by ``redact_terminal_output``; the ARG echo was not,
+    because this function only ever handled ``browser_type``.
+
+    Redaction is not forced for the ``_CREDENTIAL_BEARING_ARG`` set (unlike
+    ``browser_type``): these are ordinary log-hygiene surfaces, and an
+    operator who sets ``security.redact_secrets: false`` to debug the
+    redactor itself must still get raw values.
+    """
     if not isinstance(args, dict):
         return args
     if tool_name == "browser_type" and isinstance(args.get("text"), str):
         return {**args, "text": redact_sensitive_text(args["text"], force=True)}
+    field = _CREDENTIAL_BEARING_ARG.get(tool_name)
+    if field and isinstance(args.get(field), str):
+        masked = redact_sensitive_text(args[field])
+        if masked != args[field]:
+            return {**args, field: masked}
     return args
 
 

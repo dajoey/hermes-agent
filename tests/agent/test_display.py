@@ -326,3 +326,148 @@ class TestBuildStatusPhrase:
             assert build_status_phrase("terminal", {"command": "ls"}) is None
         finally:
             set_friendly_tool_labels(True)
+
+
+class TestTerminalCommandArgRedaction:
+    """Credential-bearing tool ARGS must be masked in display/log previews.
+
+    Regression guard for secops kanban t_805a3363 (2026-09-06). A byte-exact
+    comparison of 92 live vault secrets against all 921 kanban worker logs
+    found 11 authenticators present verbatim; 92 of the 105 occurrences came
+    from the tool-preview line, because redact_tool_args_for_display() only
+    ever handled ``browser_type``. Tool OUTPUT was already covered by
+    redact_terminal_output; the ARG echo was not.
+
+    Note the deliberate asymmetry with test_tool_call_arg_no_redaction.py:
+    args in CONVERSATION HISTORY must stay raw (replay correctness, #43083).
+    Only the DISPLAY copy is masked.
+    """
+
+    # 64 hex chars — synthetic, matches no real credential.
+    FAKE = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+    def test_bearer_header_in_terminal_command_is_masked(self):
+        cmd = f'curl -H "Authorization: Bearer {self.FAKE}" http://h/api'
+        safe = redact_tool_args_for_display("terminal", {"command": cmd})
+        assert self.FAKE not in str(safe)
+
+    def test_api_key_header_in_terminal_command_is_masked(self):
+        cmd = f"curl -s -H 'X-Api-Key: {self.FAKE}' http://h/api"
+        safe = redact_tool_args_for_display("terminal", {"command": cmd})
+        assert self.FAKE not in str(safe)
+
+    def test_env_assignment_in_terminal_command_is_masked(self):
+        safe = redact_tool_args_for_display(
+            "terminal", {"command": f"APP_TOKEN={self.FAKE} python3 run.py"}
+        )
+        assert self.FAKE not in str(safe)
+
+    def test_masked_in_the_rendered_preview_line(self):
+        cmd = f'curl -H "Authorization: Bearer {self.FAKE}" http://h/api'
+        preview = build_tool_preview("terminal", {"command": cmd})
+        assert preview is not None
+        assert self.FAKE not in preview
+
+    def test_execute_code_and_browser_exec_args_also_masked(self):
+        for tool, field in (("execute_code", "code"), ("browser_exec", "code")):
+            safe = redact_tool_args_for_display(
+                tool, {field: f"API_TOKEN={self.FAKE}\nrun()"}
+            )
+            assert self.FAKE not in str(safe), tool
+
+    def test_ordinary_commands_are_not_over_masked(self):
+        for cmd in (
+            "ls -la /opt/docker",
+            "git log --oneline -5",
+            "systemctl status caddy",
+            "curl -s http://h:8989/api/v3/health",
+            "ssh user@host 'df -h /mnt/nas'",
+        ):
+            preview = build_tool_preview("terminal", {"command": cmd})
+            assert preview is not None
+            assert "***" not in preview, cmd
+
+    def test_non_dict_args_pass_through(self):
+        assert redact_tool_args_for_display("terminal", None) is None
+        assert redact_tool_args_for_display("terminal", "notadict") == "notadict"
+
+    def test_unmatched_command_returns_the_same_object(self):
+        """No secret found -> no copy, so callers keep identity semantics."""
+        args = {"command": "ls -la"}
+        assert redact_tool_args_for_display("terminal", args) is args
+
+
+class TestUrlScopedAssignmentRedaction:
+    """A URL must not switch off assignment redaction for the whole string.
+
+    The lowercase-assign and config-key passes used to be gated on
+    ``if "://" not in text`` — whole-text. One unrelated URL disabled them
+    for everything around it, so ``export token=<secret>; curl http://h/x``
+    (verbatim in this fleet's worker logs, t_805a3363) stayed in the clear.
+    The exemption is now scoped to each URL's own span.
+    """
+
+    FAKE = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+    def test_assignment_masked_even_when_a_url_shares_the_line(self):
+        from agent.redact import redact_sensitive_text
+        for text in (
+            f"export token={self.FAKE}; curl http://h/x",
+            f"export password={self.FAKE} && wget https://h/y",
+        ):
+            assert self.FAKE not in redact_sensitive_text(text), text
+
+    def test_assignment_still_masked_without_a_url(self):
+        from agent.redact import redact_sensitive_text
+        assert self.FAKE not in redact_sensitive_text(f"export token={self.FAKE}")
+
+    def test_url_query_params_still_pass_through(self):
+        """The #77484 carve-out: workflow URLs must survive intact."""
+        from agent.redact import redact_sensitive_text
+        url = "https://example.com/cb?token=roundtripvalue123&key=abc123def456"
+        assert redact_sensitive_text(url) == url
+
+    def test_url_param_passthrough_survives_a_neighbouring_assignment(self):
+        from agent.redact import redact_sensitive_text
+        url = "https://example.com/cb?token=roundtripvalue123"
+        out = redact_sensitive_text(f"export token={self.FAKE}; curl '{url}'")
+        assert "roundtripvalue123" in out      # URL span untouched
+        assert self.FAKE not in out            # assignment outside it masked
+
+
+class TestKnownUncoveredCredentialShapes:
+    """Shapes that still leak, pinned deliberately so the gap is visible.
+
+    These are NOT bugs introduced by t_805a3363's fix — they are pre-existing
+    limits of the assignment regexes, and each is a consequence of a
+    documented carve-out:
+
+      * ``token = "v"`` (spaces around ``=``) and ``password="v"`` as a
+        Python kwarg need MID-LINE matching for a lowercase bare key.
+        _CFG_ANCHORED_RE is deliberately line-anchored (carve-out 3 at its
+        definition) so conversational ``I have password=foo`` is left alone.
+      * ``TOKEN: "v"`` — _YAML_ASSIGN_RE's ``(?!['"])`` lookahead defers
+        quoted values to _JSON_FIELD_RE, which only fires on a clean
+        ``"key": "value"`` JSON shape, not a YAML-with-quotes line.
+
+    Relaxing either would risk mangling prose and source files, which is the
+    #4367 / #35519 failure mode (an agent that reads and rewrites a config
+    would corrupt the real credential into ``***``). That tradeoff is a
+    human's call, not a worker's — so this test PINS current behaviour.
+    If you intentionally extend coverage, this test SHOULD fail: update it
+    and move the shape into TestTerminalCommandArgRedaction.
+    """
+
+    FAKE = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+    @pytest.mark.parametrize("shape", [
+        'token = "{v}"',
+        'authenticate(username="u", password="{v}")',
+        'TOKEN: "{v}"',
+    ])
+    def test_shape_is_currently_uncovered(self, shape):
+        from agent.redact import redact_sensitive_text
+        text = shape.format(v=self.FAKE)
+        assert self.FAKE in redact_sensitive_text(text), (
+            "coverage improved for this shape — move it to the covered test class"
+        )
