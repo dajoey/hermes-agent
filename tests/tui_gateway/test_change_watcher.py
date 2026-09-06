@@ -350,15 +350,66 @@ def test_sessions_floor_coalesces_burst_but_keeps_trailing_edge(watcher_home):
     server._broadcast_watched_changes(now=10.0)
     events.clear()
 
-    # A second write lands inside the 2s floor: no broadcast yet…
+    # A second write lands inside the 0.25s floor: no broadcast yet…
     time.sleep(0.02)
     _write_session_change(home / "state.db", "second")
-    server._broadcast_watched_changes(now=11.0)
+    server._broadcast_watched_changes(now=10.10)
     assert events == []
 
     # …but the change is not lost — it fires once the window opens.
-    server._broadcast_watched_changes(now=13.0)
+    server._broadcast_watched_changes(now=10.60)
     assert ("sessions.changed", {}) in events
+
+
+def test_sessions_floor_is_subsecond_even_under_a_write_storm(watcher_home):
+    """AC-2 (HermesChat v7): the floor+interval pair is the WORST-CASE delivery
+    latency a push client can see. On the old constants (0.5s poll + 2.0s floor)
+    a host with continuous unrelated state.db writes saturates the floor window,
+    so a chat message persisted right after a broadcast waits floor+interval
+    ~= 2.5s. Simulate exactly that schedule — a broadcast at t, an unrelated
+    write immediately after, THE message at t+0.01 — and assert the message's
+    broadcast lands within 1s of the write. Expressed in now= terms both trees
+    understand (no new symbols), so it baselines red on the parent for the
+    behaviour, not a missing constant.
+    """
+    home, events = watcher_home
+    _write_session_change(home / "state.db", "seed")
+    server._broadcast_watched_changes(now=0.0)
+
+    poll = server._CHANGE_WATCHES["sessions.changed"][0]
+    floor = server._CHANGE_BROADCAST_FLOOR_S["sessions.changed"]
+
+    # t=10.0: an unrelated session write fires the last broadcast before our
+    # message. The sleeps straddle filesystem mtime granularity (coarse jiffies
+    # on tmpfs): without them two adjacent commits can share st_mtime_ns and
+    # the cached mtime skips the re-read, making the 10.0 broadcast silently
+    # never fire (parent flaky-PASS).
+    time.sleep(0.05)
+    _write_session_change(home / "state.db", "unrelated")
+    server._broadcast_watched_changes(now=10.0)
+    events.clear()
+
+    # t=10.01: the message lands right after that broadcast — the worst case
+    # for any floor-based design.
+    time.sleep(0.05)
+    _write_session_change(home / "state.db", "the message")
+    write_at = 10.01
+
+    # The watcher keeps ticking. Under a *saturated* host, every interval slot
+    # carries yet another session write; the message must still go out within 1s.
+    t = 10.25
+    delivered_at = None
+    while t < 12.5 and delivered_at is None:
+        time.sleep(0.02)
+        _write_session_change(home / "state.db", f"noise {t}")  # a busy host never idles
+        server._broadcast_watched_changes(now=t)
+        if any(e[0] == "sessions.changed" for e in events):
+            delivered_at = t
+        t += 0.25
+    assert delivered_at is not None, "message never broadcast"
+    assert delivered_at - write_at < 1.0, (
+        f"worst-case write->broadcast {delivered_at - write_at:.2f}s "
+        f"(poll={poll}, floor={floor}) exceeds the 1s push budget")
 
 
 def test_pet_sig_stays_off_without_a_renderable_pet(watcher_home):

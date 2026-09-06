@@ -1,6 +1,10 @@
 """Skin + config-change watcher: on-disk signatures for skin/pet/cron/sessions/platforms/
 pairing/bot-relay state and the broadcast loop that pushes *.changed events. Bodies are
-rebound onto server.py's globals at install time (method_ctx.bind_module)."""
+rebound onto server.py's globals at install time (method_ctx.bind_module).
+
+sessions.changed runs hot (0.25s interval + 0.25s floor): it is the transport-level
+delivery signal for push-style clients (the Android chat app refetches on it), so
+its cadence is user-visible latency, not just a refresh hint."""
 
 from __future__ import annotations
 
@@ -378,7 +382,7 @@ def _skills_sig():
 _CHANGE_WATCHES: dict[str, tuple[float, Any, Any]] = {
     "pet.changed": (2.0, _pet_sig, _pet_changed_payload),
     "cron.changed": (1.0, lambda: _home_mtime_ns("cron", "jobs.json"), dict),
-    "sessions.changed": (0.5, _sessions_sig, dict),
+    "sessions.changed": (0.25, _sessions_sig, dict),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
@@ -392,7 +396,14 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any]] = {
 # state.db moves on every append of a streaming turn and gateway_state.json on
 # in-flight bookkeeping; the floor coalesces bursts to one broadcast per window,
 # trailing edge included (a floored change keeps its old signature, re-fires later).
-_CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "platforms.changed": 5.0}
+# sessions.changed floors at one per 0.25s (was 2.0s): a cross-process writer (the
+# api-server gateway) shares only state.db's mtime with this broadcaster, so the
+# floor+interval ARE the delivery latency a phone-side chat push can see. A busy
+# host saturates any larger window with unrelated store writes, queueing a real
+# message behind them; clients already coalesce refetches themselves (Android
+# single-flights its reconcile, Desktop gaps its list refresh 10s), so the cap
+# only bounds the raw frame rate (4/s max under a sustained streaming turn).
+_CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 0.25, "platforms.changed": 5.0}
 
 _change_sigs: dict[str, Any] = {}
 _change_checked_at: dict[str, float] = {}
@@ -439,7 +450,9 @@ def _ensure_skin_watcher() -> None:
 
     def _loop() -> None:
         while True:
-            time.sleep(0.5)
+            # 0.25s tick: sessions.changed is polled at 0.25s (see _CHANGE_WATCHES),
+            # and a slower loop would silently raise that interval regardless.
+            time.sleep(0.25)
             _broadcast_skin_if_changed()
             _broadcast_watched_changes()
     threading.Thread(target=_loop, name="hermes-change-watcher", daemon=True).start()
