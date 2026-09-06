@@ -1353,6 +1353,48 @@ def _redact_unterminated_json_string_value(m: re.Match, *, mask=_mask_token) -> 
     masked = json.dumps(mask(value), ensure_ascii=False)[1:-1]
     return m.group(1) + masked
 
+# Spans of URL-ish text within which assignment-shaped patterns must NOT be
+# redacted: a ``?token=…``/``&key=…`` query parameter is frequently a
+# round-trip workflow value (OAuth callback, magic link, pre-signed share
+# URL) that a skill must be able to follow. See the web-URL note near the
+# bottom of redact_sensitive_text.
+#
+# A URL runs from its scheme to the first whitespace, quote, or shell
+# metacharacter that cannot appear unencoded in one.
+_URL_SPAN_RE = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`<>\\|;]*""")
+
+
+def _url_spans(text: str) -> list[tuple[int, int]]:
+    """Return (start, end) offsets of every URL-ish run in *text*."""
+    return [m.span() for m in _URL_SPAN_RE.finditer(text)]
+
+
+def _sub_outside_urls(pattern, repl, text: str) -> str:
+    """``pattern.sub(repl, text)`` but leaving matches inside URLs alone.
+
+    Why this exists (secops kanban t_805a3363, 2026-09-06): the lowercase
+    ENV-assignment pass used to be gated on ``if "://" not in text``, which
+    is whole-text. One URL ANYWHERE in the string disabled the pass for the
+    entire string, so ``export token=<secret>; curl http://host/x`` --
+    a shape that occurs verbatim in this fleet's worker logs -- kept its
+    credential in the clear purely because a URL shared the line. Scoping
+    the exemption to the URL's own span preserves the #77484 intent (query
+    params pass through) without letting an unrelated URL switch redaction
+    off for surrounding text.
+    """
+    spans = _url_spans(text)
+    if not spans:
+        return pattern.sub(repl, text)
+
+    def _guarded(m):
+        ms, me = m.span()
+        for us, ue in spans:
+            if ms >= us and me <= ue:
+                return m.group(0)  # inside a URL — leave it alone
+        return repl(m)
+
+    return pattern.sub(_guarded, text)
+
 
 def _assignment_sub(render, *, check_keyword: bool):
     """re.sub callback: keep the match unless the key/value pair (groups[0], groups[-1]) needs redaction."""
@@ -1396,9 +1438,14 @@ def _redact_json_affixed_key_escaped(m: "re.Match[str]", mask) -> str:
 
 
 def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
-    """ENV / config / JSON / YAML assignment passes (skipped for code files). Passes
-    that would match ``token=``/``key=`` URL params skip ``://`` text (web-URL query
-    params are intentionally passed through, see redact_sensitive_text).
+    """ENV / config / JSON / YAML assignment passes (skipped for code files).
+
+    Passes that would match ``token=``/``key=`` URL params skip each URL's own
+    SPAN via ``_sub_outside_urls`` (web-URL query params are intentionally
+    passed through, see redact_sensitive_text). The exemption used to be
+    whole-text (``if "://" not in text``), which let one unrelated URL disable
+    the pass for everything around it — ``export token=<secret>; curl
+    http://host/x`` stayed in the clear (secops kanban t_805a3363, 2026-09-06).
 
     ``mask_nonreusable`` masks the assignments with the ``«redacted:…»`` sentinel that
     ``file_read=True`` already uses for prefix-matched credentials. Without it an agent
@@ -1411,12 +1458,12 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
         _redact_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}", check_keyword=True)
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
-        if "://" not in text:  # lowercase names would match URL params
-            # Skip URLs — the query string may contain ``token=``/``key=`` params that are intentionally
-            # passed through (see note near the bottom of this function; _redact_strict_url_credentials
-            # handles the opt-in case). The uppercase regex above is all-caps-only, so it never matches URL
-            # params; the lowercase one would (issue #77484).
-            text = _ENV_ASSIGN_LOWER_RE.sub(_redact_env, text)
+        # Lowercase names would match URL params, so the URL query string is
+        # exempted per-span: those ``token=``/``key=`` params are intentionally
+        # passed through (_redact_strict_url_credentials handles the opt-in
+        # case). The uppercase regex above is all-caps-only, so it never
+        # matches URL params; the lowercase one would (issue #77484).
+        text = _sub_outside_urls(_ENV_ASSIGN_LOWER_RE, _redact_env, text)
         # The keyword pre-gate is exact and matters: _CFG_DOTTED_RE backtracks
         # quadratically on long unbroken [A-Za-z0-9_.\-] runs.
         # Lowercase/dotted config keys (issue #16413). Skip URLs entirely — web-URL query params are
@@ -1426,9 +1473,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         # because _CFG_DOTTED_RE backtracks quadratically on long unbroken [A-Za-z0-9_.\-] runs (e.g.
         # base64/hex blobs in compaction payloads); the linear keyword scan prevents that pathological path
         # on secret-free text.
-        if "://" not in text and _CFG_SECRET_WORD_RE.search(text):
-            text = _CFG_DOTTED_RE.sub(_redact_env, text)
-            text = _CFG_ANCHORED_RE.sub(_redact_env, text)
+        if _CFG_SECRET_WORD_RE.search(text):
+            text = _sub_outside_urls(_CFG_DOTTED_RE, _redact_env, text)
+            text = _sub_outside_urls(_CFG_ANCHORED_RE, _redact_env, text)
             text = redact_spaced_cfg_assignments(text, mask)
 
     if ":" in text and '"' in text:
@@ -1453,7 +1500,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
 
     # YAML after JSON; unwrap scalars before the shared assignment gate so
     # quoted programmatic env lookups retain the same exemption as bare ones.
-    if ":" in text and "://" not in text:
+    if ":" in text:
         def _redact_yaml(m):
             key, sep, value = m.groups()
             quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
@@ -1466,7 +1513,12 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             if not _should_redact_assignment(key, inner, check_keyword=True):
                 return m.group(0)
             return f"{key}{sep}{quote}{mask(inner)}{quote}"
-        text = _YAML_ASSIGN_RE.sub(_redact_yaml, text)
+        # The URL exemption is per-span (_sub_outside_urls), not whole-text:
+        # ``password: <secret>`` next to an unrelated URL still redacts — one
+        # URL must not switch the pass off for the text around it (secops
+        # kanban t_805a3363, 2026-09-06). ``token=``/``key=`` query params
+        # inside a URL span stay passed through (issue #77484).
+        text = _sub_outside_urls(_YAML_ASSIGN_RE, _redact_yaml, text)
     return text
 
 
