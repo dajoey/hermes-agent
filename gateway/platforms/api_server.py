@@ -3504,12 +3504,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ``before_claimed_at`` (cursor — pass the last row's ``claimed_at``
         to fetch the next older page).
         """
-        auth_err = self._check_auth(request)
-        if auth_err:
-            return auth_err
-        cron_err = self._check_jobs_available()
-        if cron_err:
-            return cron_err
+        # Same prelude as _handle_list_jobs: auth → cron-available via the
+        # shared guard. (This handler originally called the deleted
+        # _check_jobs_available() directly — born broken on a base that had
+        # already inlined it, 500ing every request; the guard restores the
+        # intended 501-when-cron-unavailable behaviour and tracks the
+        # siblings as the guard evolves.)
+        _, err = self._cron_request_guard(request)
+        if err:
+            return err
 
         job_id = request.query.get("job_id")
         if job_id is not None:
