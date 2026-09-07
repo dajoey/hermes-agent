@@ -342,6 +342,44 @@ _CFG_ANCHORED_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# Quoted ``"user:password"`` pairs inside command strings / embedded code — the
+# inline Basic-auth and base64 shapes: ``req.add_header("Authorization", "Basic " +
+# base64.b64encode(b"joey:<pw>"))`` in a heredoc carries the credential as a
+# QUOTED ``user:pass`` literal, which no assignment pattern can see (the colon
+# is inside the quotes, no KEY= anywhere). Verified leak: secops kanban
+# t_da096f94 — linuxops worker log t_b6781df9 L158, the whole ``python3 -``
+# heredoc echoed verbatim into the terminal preview line.
+#
+# Deliberately narrow, because this pass runs on preview surfaces where a
+# mangled string is a corrupted diagnostic:
+#   - value floor 5 chars AND _looks_like_opaque_credential() — ``"Answer:
+#     correct"`` / ``"localhost:8080"`` / short weak words stay readable;
+#   - the value class excludes ``:`` ``/`` ``\\`` whitespace and quotes, so
+#     ISO timestamps (``"2024-01-01T00:00:00Z"``), header pairs
+#     (``"Content-Type: application/json"``) and multi-colon strings never match
+#     (a password containing those characters is missed — a false negative,
+#     never a mangle);
+#   - the lookahead after the opening quote skips scheme-shaped strings
+#     (``"https://…"``) and known-safe bare words, so quoted URLs survive.
+_QUOTED_USER_PASS_RE = re.compile(
+    r"(['\"])"
+    r"(?!(?:[A-Za-z][A-Za-z0-9+.\-]*:(?://|/|\\))"  # scheme://…, scheme:/path
+    r"|true\1|false\1|none\1|null\1|nil\1|undefined\1)"  # bare safe words
+    r"([A-Za-z0-9._%+-]{2,64})"
+    r":"
+    r"([^'\"\s:/\\]{5,})"
+    r"\1"
+)
+
+
+def _redact_quoted_user_pass(text: str) -> str:
+    """Mask opaque ``"user:password"`` quoted pairs (see _QUOTED_USER_PASS_RE)."""
+    def _sub(m):
+        if not _looks_like_opaque_credential(m.group(3)):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}:***{m.group(1)}"
+    return _QUOTED_USER_PASS_RE.sub(_sub, text)
+
 # Unquoted YAML / colon config (``password: secret``): keyword in the KEY
 # (anchored to line start) and a single whitespace-free value, so ``note:
 # secret meeting`` is left alone. Bare ``auth`` excluded so ``Authorization:``
@@ -976,7 +1014,10 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         text = _sub_outside_urls(
             _YAML_ASSIGN_RE,
             _assignment_sub(lambda g: f"{g[0]}{g[1]}{mask(g[2])}", check_keyword=True), text)
-    return text
+    # Quoted ``"user:pass"`` pairs (heredoc Basic-auth/base64 shapes). After the
+    # URL passes: quoted ``"user:pass"`` literals inside URLs still redact, but
+    # ``https://user:pass@host`` connection strings were already handled above.
+    return _redact_quoted_user_pass(text)
 
 
 def _redact_url_credentials(text: str, code_file: bool) -> str:

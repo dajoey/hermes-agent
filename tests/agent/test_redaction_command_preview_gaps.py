@@ -1,0 +1,156 @@
+"""Regression tests: credential-bearing command/diff previews still leaked to worker logs.
+
+Fixtures: secops kanban t_da096f94 — two worker-log leaks post-dating the
+2026-09-06 redactor fix (9dd07e5bbc):
+
+  1. t_ba7ec04a L3027 — ``HELM_APP_TOKEN=<value>`` reached the log via the
+     patch tool's ``review diff`` echo: a diff CONTEXT line from a
+     gradle.properties whose last line already held the assignment.
+  2. t_b6781df9 L158 — ``joey:<WIKI_PASS>`` inside
+     ``base64.b64encode(b"joey:<pw>")`` in a ``python3 -`` heredoc, echoed
+     verbatim into the terminal preview line. A quoted ``user:pass`` pair
+     inside a command string matches no assignment-shaped pattern.
+
+Token literals are prefix+suffix CONCATENATIONS (no contiguous
+secret-shaped literal in this file), mirroring the convention in
+test_redact.py so push protection never fires on this tree.
+"""
+
+import json
+
+from agent.display import extract_edit_diff, redact_tool_args_for_display
+from agent.redact import redact_sensitive_text
+
+WIKI_PASS = "W1k" + "i" + "Pq7Zx9Lm!v2"          # 15 opaque chars
+HELM_TOKEN = "AAD" + "BbC0dD1eE2fF3gG4hH5iI6jJ7kK8lL9mM0nN1oO2"  # 44 chars
+
+
+def _heredoc_command() -> str:
+    """The t_b6781df9 L158 shape: python3 heredoc with inline Basic-auth."""
+    return (
+        "python3 - <<'EOF' import urllib.request, base64 "
+        'url = "https://wiki.dajoey.com/APIs/Plaid.md" '
+        "req = urllib.request.Request(url) "
+        'req.add_header("Authorization", "Basic " + '
+        f'base64.b64encode(b"joey:{WIKI_PASS}").decode()) '
+        'print(urllib.request.urlopen(req, timeout=30).read().decode()) EOF'
+    )
+
+
+def _diff_with_secret_context_line() -> str:
+    """The t_ba7ec04a L3027 shape: the leaked line was a diff CONTEXT line."""
+    return (
+        "--- a/app/gradle.properties\n"
+        "+++ b/app/gradle.properties\n"
+        "@@ -1,6 +1,14 @@\n"
+        " android.useAndroidX=true\n"
+        f" HELM_APP_TOKEN={HELM_TOKEN}\n"
+        "+org.gradle.parallel=false\n"
+    )
+
+
+class TestQuotedUserPassPairs:
+    """Fixture 2: quoted ``user:pass`` pairs inside command strings."""
+
+    def test_b64_heredoc_basic_auth_masked(self):
+        out = redact_sensitive_text(_heredoc_command())
+        assert WIKI_PASS not in out
+        assert "joey:***" in out
+
+    def test_terminal_arg_preview_masks_pair(self):
+        args = redact_tool_args_for_display("terminal", {"command": _heredoc_command()})
+        assert isinstance(args, dict) and isinstance(args["command"], str)
+        assert WIKI_PASS not in args["command"]
+
+    def test_execute_code_arg_preview_masks_pair(self):
+        args = redact_tool_args_for_display("execute_code", {"code": _heredoc_command()})
+        assert isinstance(args, dict) and isinstance(args["code"], str)
+        assert WIKI_PASS not in args["code"]
+
+    def test_single_quoted_pair_masked(self):
+        out = redact_sensitive_text(f"curl -u 'joey:{WIKI_PASS}' http://host/x")
+        assert WIKI_PASS not in out
+
+    def test_short_or_human_value_not_masked(self):
+        # The opacity gate: short/weak or human-readable values stay readable.
+        keep = [
+            'print("status: pending")',
+            'msg = "Answer: validation failed on hostA1"',
+            '"Content-Type: application/json"',
+            '"2024-01-01T00:00:00Z"',
+            '"localhost:8080"',
+            'cfg = "flag: true"',
+            'git commit -m "fix: token handling in key code"',
+            'curl "https://wiki.dajoey.com/APIs/Plaid.md"',
+        ]
+        for text in keep:
+            assert redact_sensitive_text(text) == text, text
+
+    def test_url_userinfo_still_masked(self):
+        out = redact_sensitive_text(f"psql postgresql://admin:{WIKI_PASS}@db:5432/app")
+        assert WIKI_PASS not in out
+
+    def test_code_file_round_trip_unaffected(self):
+        # file_read/code_file carve-out: a script legitimately containing the
+        # line must round-trip byte-identically (#35519 failure mode).
+        line = f'req.add_header("Authorization", "Basic " + base64.b64encode(b"joey:{WIKI_PASS}").decode())'
+        assert redact_sensitive_text(line, code_file=True) == line
+        assert redact_sensitive_text(line, file_read=True) == line
+
+
+class TestPatchDiffEcho:
+    """Fixture 1: extract_edit_diff output feeds preview surfaces unfiltered."""
+
+    def test_patch_result_diff_masks_context_line(self):
+        diff = _diff_with_secret_context_line()
+        out = extract_edit_diff("patch", json.dumps({"diff": diff}))
+        assert out is not None
+        assert HELM_TOKEN not in out
+        assert "HELM_APP_TOKEN=" in out  # key preserved, value masked
+        assert "+org.gradle.parallel=false" in out  # +/- lines unaffected
+
+    def test_snapshot_diff_masks_context_line(self, tmp_path):
+        from agent.display import capture_local_edit_snapshot
+
+        target = tmp_path / "gradle.properties"
+        target.write_text(f"android.useAndroidX=true\nHELM_APP_TOKEN={HELM_TOKEN}\n", encoding="utf-8")
+        snapshot = capture_local_edit_snapshot("write_file", {"path": str(target)})
+        target.write_text("android.useAndroidX=true\norg.gradle.parallel=false\n", encoding="utf-8")
+        out = extract_edit_diff(
+            "write_file", '{"bytes_written": 4}',
+            function_args={"path": str(target)}, snapshot=snapshot,
+        )
+        assert out is not None
+        assert HELM_TOKEN not in out
+        assert "HELM_APP_TOKEN=" in out
+
+    def test_unrelated_diff_unchanged(self):
+        diff = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+        out = extract_edit_diff("patch", json.dumps({"diff": diff}))
+        assert out == diff
+
+
+class TestExistingSurfacesStillMasked:
+    """Guard: the new pass must not weaken the masks already relied on."""
+
+    def test_env_assignment(self):
+        assert "ghp_ABCDEFGHIJK" not in redact_sensitive_text("export API_TOKEN=ghp_ABCDEFGHIJK")
+
+    def test_auth_header(self):
+        assert "eyJhbGciOiJIUzI1NiIsInR5cCI6" not in redact_sensitive_text(
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6")
+
+    def test_sshpass_argv(self):
+        assert "MyPassw0rd!" not in redact_sensitive_text("sshpass -p 'MyPassw0rd!' ssh host")
+
+    def test_json_and_yaml(self):
+        assert "sk-test1234567890abcd" not in redact_sensitive_text('{"apiKey": "sk-test1234567890abcd"}')
+        assert "hunter2secure" not in redact_sensitive_text("password: hunter2secure")
+
+    def test_checkpoint_label_slice_masked(self):
+        # Destructive-command checkpoint labels embed command[:60]; the label
+        # path now runs the command through redact_tool_args_for_display first.
+        cmd = "rm -rf /tmp/bucket # deploy with API_TOKEN=ghp_ABCDEFGHIJK"
+        args = redact_tool_args_for_display("terminal", {"command": cmd})
+        assert isinstance(args, dict) and isinstance(args["command"], str)
+        assert "ghp_ABCDEFGHIJK" not in args["command"][:60]

@@ -767,15 +767,26 @@ def extract_edit_diff(
     tool_name: str, result: str | None, *,
     function_args: dict | None = None, snapshot: LocalEditSnapshot | None = None,
 ) -> str | None:
-    """Extract a unified diff from a file-edit tool result."""
+    """Extract a unified diff from a file-edit tool result, redacted for display.
+
+    The returned text is echoed verbatim into preview surfaces (the CLI's
+    ``review diff`` block, ACP tool-call content) with NO later redaction pass,
+    and diff text is not covered by ``redact_tool_args_for_display`` (that only
+    sees tool ARGUMENTS, not the diff a snapshot rebuilds). Verified leak:
+    secops kanban t_da096f94 — an androiddev worker's ``patch`` of a
+    gradle.properties whose last line already held ``HELM_APP_TOKEN=<value>``
+    sent that context line, verbatim, into the kanban worker log (t_ba7ec04a
+    L3027). Redact here so every consumer of this function inherits the mask.
+    """
     if tool_name == "patch" and result:
         data = safe_json_loads(result)
         diff = data.get("diff") if isinstance(data, dict) else None
         if isinstance(diff, str) and diff.strip():
-            return diff
+            return redact_sensitive_text(diff)
     if tool_name not in {"write_file", "patch", "skill_manage"} or not _result_succeeded(result):
         return None
-    return _diff_from_snapshot(snapshot)
+    diff = _diff_from_snapshot(snapshot)
+    return redact_sensitive_text(diff) if diff else diff
 
 
 def _emit_inline_diff(diff_text: str, print_fn) -> bool:

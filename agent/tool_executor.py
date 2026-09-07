@@ -1050,7 +1050,12 @@ def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -
                 if container_backend_for_task(effective_task_id or "default") is None:
                     from agent.runtime_cwd import scope_terminal_cwd
                     cwd = function_args.get("workdir") or scope_terminal_cwd() or os.getcwd()
-                    agent._checkpoint_mgr.ensure_checkpoint(cwd, f"before terminal: {command[:60]}")
+                    # Label is a display surface (session names / logs); mask the
+                    # command through the same preview redactor the other
+                    # terminal-arg previews use before embedding a slice of it.
+                    safe_args = _redact_tool_args_for_display("terminal", {"command": str(command)}) or {}
+                    safe_command = str(safe_args.get("command", command))
+                    agent._checkpoint_mgr.ensure_checkpoint(cwd, f"before terminal: {safe_command[:60]}")
 
 
 def _emit_tool_complete_and_risk(agent, ref: _ToolCallRef, result, risk_metadata, blocked: bool) -> None:
