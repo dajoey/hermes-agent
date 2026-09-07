@@ -4919,6 +4919,24 @@ def _is_actual_auxiliary_route(req: _ResolveRequest, base_url: str) -> bool:
     )
 
 
+def _opencode_muse_needs_responses(provider: Optional[str], model: Optional[str]) -> bool:
+    """True for muse-* models on an OpenCode-family provider (Responses API only).
+
+    Local carry until upstream lands its own (house patch, 2026-09-07): OpenCode's muse
+    models 500 on the relay's /chat/completions and are served only via /responses
+    (opencode issue #47349) while GLM on the same relay is the inverse — the split is
+    per-MODEL at OpenCode's gateway, so this gates on the muse slug and never flips
+    GLM/kimi routes. Mirrors AIAgent._provider_model_requires_responses_api.
+    """
+    if "muse" not in (model or "").lower():
+        return False
+    try:
+        from hermes_cli.models import opencode_provider_family
+        return opencode_provider_family(str(provider or "").strip().lower()) is not None
+    except Exception:
+        return False
+
+
 def _wrap_transport(req: _ResolveRequest, client_obj: Any, final_model_str: str,
                     base_url_str: str = "", api_key_str: str = ""):
     """Wrap a plain OpenAI client in the right transport adapter; specialized wrappers pass through.
@@ -4948,6 +4966,12 @@ def _wrap_transport(req: _ResolveRequest, client_obj: Any, final_model_str: str,
             and base_url_hostname(base_url_str) == "api.openai.com"
             and "codex" in (final_model_str or "").lower()
         )
+        # Local carry until upstream lands its own (house patch, 2026-09-07), mirroring
+        # AIAgent._provider_model_requires_responses_api: OpenCode's muse models 500 on the
+        # relay's /chat/completions and are served only via /responses (per-model split at
+        # OpenCode's gateway; opencode issue #47349). GLM/kimi on the same relay 500 on
+        # /responses and must stay on chat completions — gated on the muse slug, not the family.
+        or (not req.api_mode and _opencode_muse_needs_responses(req.provider, final_model_str))
     )
     if needs_codex:
         logger.debug("resolve_provider_client: wrapping client in CodexAuxiliaryClient "

@@ -665,7 +665,19 @@ class AIAgent(
                 return _should_use_copilot_responses_api(model)
             except Exception:
                 pass  # fall back to the generic GPT-5 rule
-        return AIAgent._model_requires_responses_api(model)
+        if AIAgent._model_requires_responses_api(model):
+            return True
+        # Local carry until upstream lands its own (house patch, 2026-09-07): OpenCode's
+        # muse models 500 on the relay's /chat/completions and are served only via
+        # /responses, while its GLM models are the inverse — the split is per-MODEL at
+        # OpenCode's gateway (opencode issue #47349; Zen docs list muse under /responses).
+        try:
+            from hermes_cli.models import opencode_provider_family
+            if opencode_provider_family(normalized_provider) and "muse" in (model or "").lower():
+                return True
+        except Exception:
+            pass  # family lookup is advisory; the GPT-5 rule above already returned
+        return False
 
     def _max_tokens_param(self, value: int) -> dict:
         """``max_completion_tokens`` for newer OpenAI families (and Azure / Copilot serving them), else
