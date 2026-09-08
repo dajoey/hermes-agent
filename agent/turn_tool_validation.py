@@ -190,6 +190,17 @@ def validate_tool_calls(
                 f"(finish_reason={finish_reason!r}) — refusing to execute.",
                 force=True, diagnostic=True,
             )
+            # A provider whose thinking eats the output cap emits cut-off arguments
+            # every call; dying here with no answer while fallback rungs are
+            # configured is the failure mode from kanban t_525a9e8c. Escalate to the
+            # chain once (the broken response was never appended, so messages are
+            # clean and a bare continue re-issues against the new provider).
+            if agent._has_pending_fallback() and agent._try_activate_fallback():
+                agent._buffer_status(
+                    "⚠️ Tool-call arguments truncated mid-stream — switching to fallback provider...")
+                agent._invalid_json_retries = 0
+                agent._cleanup_task_resources(effective_task_id)
+                return _verdict("continue")
             agent._invalid_json_retries = 0
             agent._cleanup_task_resources(effective_task_id)
             # Blame the output cap only when the model reported one; otherwise the args

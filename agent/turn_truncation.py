@@ -262,6 +262,26 @@ def _abort_reason(agent: Any, content: Any, has_tool_calls: bool) -> Optional[tu
     return None
 
 
+def _arm_fallback_restart(st: _Trunc, _retry: TurnRetryState) -> None:
+    """Shared fallback arm: roll partial fragments back to the last clean turn,
+    unmark survivors, reset the continuation/retry counters and arm a rebuilt-messages
+    restart so the next attempt runs on the new provider."""
+    agent = st.agent
+    if st.truncated_response_parts:
+        st.messages = agent._get_messages_up_to_last_assistant(st.messages)
+    for _frag in st.messages:
+        if isinstance(_frag, dict):
+            _frag.pop("_length_continuation_fragment", None)
+            _frag.pop("_length_continuation_nudge", None)
+    agent._session_messages = st.messages
+    st.length_continue_retries = 0
+    st.truncated_response_parts = []
+    st.retry_count = 0
+    st.compression_attempts = 0
+    _retry.primary_recovery_attempted = False
+    _retry.restart_with_rebuilt_messages = True
+
+
 def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[TruncationVerdict]:
     """Content-filter stream stall → fallback. ``_content_filter_terminated`` is
     content-deterministic, so escalate before retrying the primary; without a fallback
@@ -280,19 +300,7 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
     if agent._try_activate_fallback():
         # Roll partial content back to the last clean turn so the fallback gets a
         # coherent continuation point; unmark survivors (their text left the partial).
-        if st.truncated_response_parts:
-            st.messages = agent._get_messages_up_to_last_assistant(st.messages)
-        for _frag in st.messages:
-            if isinstance(_frag, dict):
-                _frag.pop("_length_continuation_fragment", None)
-                _frag.pop("_length_continuation_nudge", None)
-        agent._session_messages = st.messages
-        st.length_continue_retries = 0
-        st.truncated_response_parts = []
-        st.retry_count = 0
-        st.compression_attempts = 0
-        _retry.primary_recovery_attempted = False
-        _retry.restart_with_rebuilt_messages = True
+        _arm_fallback_restart(st, _retry)
         return st.done("break")
     agent._vprint(
         f"{agent.log_prefix}⚠️  No fallback provider configured — retrying with same provider "
@@ -300,6 +308,27 @@ def _content_filter_fallback(st: _Trunc, _retry: TurnRetryState) -> Optional[Tru
         force=True, diagnostic=True,
     )
     return None
+
+
+def _length_ceiling_fallback(st: _Trunc, _retry: TurnRetryState) -> bool:
+    """At the continuation ceiling, escalate to the fallback chain once.
+
+    True when a fallback was activated: the fragment trail is rolled back and
+    ``restart_with_rebuilt_messages`` armed so the next attempt runs on the new
+    provider (mirrors ``_content_filter_fallback``). Without this, a provider whose
+    thinking eats the entire output cap every call burns 4 continuations and dies
+    with no answer even though working fallback rungs are configured
+    (kanban t_525a9e8c). No fallback configured → False, behavior unchanged.
+    """
+    agent = st.agent
+    if not (agent._has_pending_fallback() and agent._try_activate_fallback()):
+        return False
+    agent._vprint(
+        f"{agent.log_prefix}🛡️  Output cap exhausted on every continuation — activating fallback provider...",
+        force=True,
+    )
+    _arm_fallback_restart(st, _retry)
+    return True
 
 
 def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -> TruncationVerdict:
@@ -350,6 +379,10 @@ def _continue_text(st: _Trunc, _retry: TurnRetryState, assistant_message: Any) -
     )
     # The one-shot reasoning-off override must not leak into the next turn.
     agent._ephemeral_reasoning_off = False
+    # A different provider may finish what this one cannot: try the fallback chain
+    # before the ceiling exit (chain-gated — False when nothing is configured).
+    if not partial_response and _length_ceiling_fallback(st, _retry):
+        return st.done("break")
     agent._vprint(
         f"{agent.log_prefix}⚠️  Not continuing — each attempt would only grow the prompt."
         if filled is not None else

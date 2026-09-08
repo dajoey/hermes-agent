@@ -9,6 +9,7 @@ returns a ``TurnContext`` with only the locals the loop reads back.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -199,6 +200,13 @@ def _maybe_title_session_at_turn_start(
     agent: Any, messages: list[Any], title_user_message: Optional[str] = None,
 ) -> None:
     """Kick off auto-titling for the session's first user message; never fatal."""
+    # Kanban worker sessions (tier-opt 2026-09-07): the dispatcher already names
+    # them deterministically from the task id. An LLM title call per worker
+    # session (40-80/day) burned the auxiliary zai quota and, when it
+    # rate-limited, walked the fallback chain onto the paid rung (incidents
+    # t_d3ef56ce / t_f62e9578). Worker sessions are cosmetic-to-title.
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return
     session_db = getattr(agent, "_session_db", None)
     session_id = getattr(agent, "session_id", None)
     if not session_db or not session_id:
