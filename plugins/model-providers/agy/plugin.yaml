@@ -1,5 +1,0 @@
-name: agy-provider
-kind: model-provider
-version: 1.0.0
-description: Antigravity CLI (agy) as an external-process provider — Google One / Antigravity subscription quota
-author: Joey Horne
