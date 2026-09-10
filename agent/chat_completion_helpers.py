@@ -43,7 +43,13 @@ from agent.gemini_native_adapter import is_native_gemini_base_url
 # misidentify and, without an api_key, return 401 on every leg (issue #89863).
 from agent.model_metadata import is_local_endpoint
 from agent.message_content import flatten_message_text
-from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
+from agent.message_metadata import (
+    PERSISTENCE_ONLY_MESSAGE_FIELDS,
+    TURN_USAGE_MESSAGE_KEY as _TURN_USAGE_MESSAGE_KEY,
+    append_message,
+    data_use_requirement,
+    stamp_message_timestamp,
+)
 from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, sanitize_outbound_kwargs, strip_images_for_rejecting_model,
@@ -1647,6 +1653,16 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     msg = stamp_message_timestamp({"role": "assistant",
         "content": _assistant_content_for_storage(agent, assistant_message), "reasoning": reasoning_text,
         "finish_reason": finish_reason})
+    # Claim the usage block ``record_response_usage`` published for the response this message
+    # was built from, so it lands on the durable row (messages.usage) and survives into history.
+    # CLAIMED, not read: a discarded/retried response must not donate its numbers to a later row,
+    # and a response the provider sent no usage for stays honestly unstamped.
+    _pending_usage = getattr(agent, "_pending_message_usage", None)
+    if isinstance(_pending_usage, dict) and _pending_usage:
+        # Underscore-prefixed: every wire path strips ``_`` keys, so this display-only record
+        # never reaches a provider. ``session_persistence._db_flush_row`` maps it to the column.
+        msg[_TURN_USAGE_MESSAGE_KEY] = _pending_usage
+        agent._pending_message_usage = None
 
     raw_reasoning_content = getattr(assistant_message, "reasoning_content", None)
     if raw_reasoning_content is None:
@@ -2051,6 +2067,43 @@ def _buffer_fallback_notice(agent, notice: str) -> None:
         agent._pending_fallback_notice = [str(pending), notice] if pending else [notice]
 
 
+def _defer_instead_of_walking(agent, reason: FailoverReason | None) -> bool:
+    """True when this UNATTENDED run should PARK on the primary's reset rather than
+    walk the chain (config ``fallback.unattended_on_rate_limit: defer``).
+
+    Rationale: the walk exists because a human is waiting. Nobody is waiting on a
+    cron fire or a kanban worker, and on a capped day the walk spends the whole
+    chain — down to a paid floor — on work that would have run fine an hour later.
+    Every gate is in ``agent.unattended_defer.resolve_deferral``, which fails OPEN,
+    so an interactive session (or any run with no reset timestamp) is unaffected.
+
+    STICKY: once a deferral is recorded for this run, every later walk attempt is
+    refused regardless of ``reason``. Without that, the eager-fallback site defers
+    but the max-retries-exhausted site (``turn_api_error``) calls this with
+    ``reason=None`` moments later and walks the chain anyway — the exact behaviour
+    the deferral exists to prevent.
+    """
+    from agent.unattended_defer import format_reset, get_deferral, record_deferral, resolve_deferral
+    already = get_deferral(agent)
+    if already:
+        logger.debug("Fallback walk refused: run already deferred until %s", format_reset(already))
+        return True
+    reset_at = resolve_deferral(agent, reason, error_context=getattr(agent, "_last_error_context", None))
+    if not reset_at:
+        return False
+    record_deferral(agent, reset_at)
+    logger.warning(
+        "Unattended run deferred: %s/%s rate-limited until %s; parking instead of walking the "
+        "fallback chain (fallback.unattended_on_rate_limit=defer)",
+        getattr(agent, "provider", "?"), getattr(agent, "model", "?"), format_reset(reset_at),
+    )
+    _buffer_fallback_notice(agent, (
+        f"⏸️ Deferred: {getattr(agent, 'model', '?')} via {getattr(agent, 'provider', '?')} is "
+        f"rate-limited until {format_reset(reset_at)}. Unattended run parked rather than "
+        f"falling back to a costlier model."))
+    return True
+
+
 def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
@@ -2059,6 +2112,12 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
+    # Defer-on-429 for unattended runs. Checked BEFORE the chain index so the walk
+    # never starts; returning False makes every existing caller take the same path
+    # it takes on an exhausted chain (buffered notice, turn ends), which is exactly
+    # the "park this run" semantics the terminal sites then act on.
+    if _defer_instead_of_walking(agent, reason):
+        return False
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
             return _fallback_chain_exhausted(agent, reason)
