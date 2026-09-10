@@ -23,6 +23,7 @@ from agent.redact import redact_sensitive_text
 
 WIKI_PASS = "W1k" + "i" + "Pq7Zx9Lm!v2"          # 15 opaque chars
 HELM_TOKEN = "AAD" + "BbC0dD1eE2fF3gG4hH5iI6jJ7kK8lL9mM0nN1oO2"  # 44 chars
+BARE_TOKEN = "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u" + "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u"  # 64 opaque chars
 
 
 def _heredoc_command() -> str:
@@ -154,3 +155,55 @@ class TestExistingSurfacesStillMasked:
         args = redact_tool_args_for_display("terminal", {"command": cmd})
         assert isinstance(args, dict) and isinstance(args["command"], str)
         assert "ghp_ABCDEFGHIJK" not in args["command"][:60]
+
+
+class TestBareCodeAssignments:
+    """Bare ``token = "<opaque>"`` source assignments — secops kanban t_55cbb9fe.
+
+    The lowercase ENV pass (_ENV_ASSIGN_LOWER_RE) deliberately skips a bare
+    ``token=``/``password=`` (#77484), which left Python/JS source literals
+    unprotected: a browser-tool payload echoing ``token = "<64-char hex>"``
+    into a worker log leaked a LIVE authenticator verbatim.
+    """
+
+    def test_double_quoted_masked(self):
+        out = redact_sensitive_text(f'token = "{BARE_TOKEN}"')
+        assert BARE_TOKEN not in out
+        assert 'token = "***"' in out
+
+    def test_single_quoted_masked(self):
+        out = redact_sensitive_text(f"token = '{BARE_TOKEN}'")
+        assert BARE_TOKEN not in out
+        assert "token = '***'" in out
+
+    def test_multiline_code_block_masked(self):
+        out = redact_sensitive_text(f'def f():\n    token = "{BARE_TOKEN}"\n    return token')
+        assert BARE_TOKEN not in out
+
+    def test_squashed_one_line_masked(self):
+        out = redact_sensitive_text(f'token = "{BARE_TOKEN}"; print(token)')
+        assert BARE_TOKEN not in out
+
+    def test_fstring_name_untouched(self):
+        # ``f"Bearer {token}"`` references a NAME, not a value — must stay.
+        text = 'f"Bearer {token}"'
+        assert redact_sensitive_text(text) == text
+
+    def test_all_exact_names_masked(self):
+        for name in ("api_key", "key", "token", "secret", "password"):
+            out = redact_sensitive_text(f'{name} = "{BARE_TOKEN}"', force=True)
+            assert BARE_TOKEN not in out, name
+
+    def test_prose_and_short_values_unchanged(self):
+        keep = [
+            "token=abc",                       # no spaces/quotes
+            'token = "CPU"',                   # short value
+            'token = "local"',
+            'token = "Answer: validation failed on hostA1"',  # prose w/ spaces
+            'token = "2024-01-01T00:00:00Z"',  # ISO timestamp
+            'token = "localhost:8080"',        # host:port
+            'tokenizer = "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u"',  # prose word
+            '?token=aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u',          # URL query param
+        ]
+        for text in keep:
+            assert redact_sensitive_text(text, force=True) == text, text
