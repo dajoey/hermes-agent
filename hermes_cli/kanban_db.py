@@ -637,6 +637,11 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
+    # Coding harness for this card; None = the built-in Hermes worker.
+    # See hermes_cli/kanban_executors.py for the catalog and sandbox mapping.
+    executor: Optional[str] = None
+    # Sandbox level for ``executor``; None resolves to workspace-write, never full access.
+    executor_sandbox: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -673,6 +678,7 @@ _TASK_OPTIONAL_COLUMNS = (
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
     "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "executor", "executor_sandbox",
 )
 
 
@@ -873,7 +879,30 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Earliest epoch-seconds at which this task may be dispatched. Written by
+    -- the defer-on-429 path: when an unattended worker's PRIMARY model is
+    -- rate-limited until a known reset, the card goes back to ``ready`` with
+    -- ``not_before`` set, so the dispatcher skips it until the reset elapses
+    -- rather than respawning a worker that will 429 again on its first call.
+    -- NULL (the common case) means dispatchable now.
+    not_before           INTEGER,
+    -- Which harness executes this card. NULL (or 'hermes') = the built-in
+    -- Hermes worker: the dispatcher spawns `hermes -p <assignee> chat -q
+    -- "work kanban task <id>"` exactly as before. Any other value names a
+    -- coding CLI in hermes_cli/kanban_executors.py ('claude-code', 'codex',
+    -- 'opencode', 'agy'); the dispatcher then spawns `hermes kanban
+    -- run-executor <id>`, which renders the card into a prompt, runs that CLI
+    -- once non-interactively with the workspace as cwd, and writes its final
+    -- message back onto the card.
+    executor             TEXT,
+    -- Provider-neutral sandbox level for `executor`: 'read-only',
+    -- 'workspace-write' or 'danger-full-access'. NULL resolves to
+    -- 'workspace-write' — the harness may write inside its own workspace and
+    -- nowhere else. Full access is NEVER the default: a card must ask for it
+    -- explicitly. A harness that cannot enforce the requested level refuses
+    -- the run instead of silently downgrading.
+    executor_sandbox     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1016,6 +1045,52 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     if provider and not model:
         raise ValueError("provider_override requires a model_override")
     return model, provider
+
+
+def _validate_executor(
+    executor: Optional[str], sandbox: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Normalise the executor/sandbox pair, rejecting unknown values at write
+    time rather than at dispatch time.
+
+    An unknown harness name or an unsupported sandbox level must fail the
+    ``create``/``set-executor`` call — a card that only reveals its bad policy
+    when the dispatcher tries to run it burns a spawn and looks like a crash.
+    A sandbox on a ``hermes``-executor card is also rejected: the built-in
+    worker has its own permission system and would silently ignore it.
+    """
+    from hermes_cli import kanban_executors as _kx
+
+    name = _kx.normalize_executor(executor)
+    level = _kx.normalize_sandbox(sandbox)
+    if level and name is None:
+        raise ValueError(
+            "executor_sandbox requires an executor; the built-in Hermes worker "
+            "has its own permission system and would ignore the level"
+        )
+    if name and level:
+        # Fail here, not at dispatch: the card must not accept a policy the
+        # chosen harness cannot actually enforce.
+        _kx.get_executor(name).sandbox_args(level)
+    return name, level
+
+
+def _executor_sandbox_for_event(
+    executor: Optional[str], sandbox: Optional[str],
+) -> Optional[str]:
+    """Sandbox level as it will actually be enforced, for the event payload.
+
+    A ``hermes``-executor card has no harness sandbox at all (None). Any other
+    card runs at ``sandbox`` or, when that is NULL, at the workspace-scoped
+    default — recording the resolved value means a later audit of "what
+    permissions did this card run with" reads one field instead of
+    re-implementing the default.
+    """
+    if not executor:
+        return None
+    from hermes_cli import kanban_executors as _kx
+
+    return _kx.resolve_sandbox(sandbox)
 
 
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
@@ -1167,6 +1242,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    executor: Optional[str] = None, executor_sandbox: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1182,6 +1258,9 @@ def create_task(
     in the active profile's projects.db — see ``_resolve_project_link``.
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
+    ``executor`` names a coding harness (``claude-code``/``codex``/``opencode``/
+    ``agy``) instead of the built-in Hermes worker; ``executor_sandbox`` picks
+    its containment level and defaults to workspace-scoped, never full access.
     """
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
@@ -1189,6 +1268,7 @@ def create_task(
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    executor, executor_sandbox = _validate_executor(executor, executor_sandbox)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
@@ -1266,8 +1346,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        executor, executor_sandbox
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1277,6 +1358,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        executor, executor_sandbox,
                     ),
                 )
                 for pid in parents:
@@ -1299,6 +1381,13 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "executor": executor,
+                        # Resolved, not raw: the created event should record the
+                        # level the card will ACTUALLY run at, so an audit never
+                        # has to re-derive the NULL -> workspace-write default.
+                        "executor_sandbox": (
+                            _executor_sandbox_for_event(executor, executor_sandbox)
+                        ),
                     },
                 )
                 if task_status == "blocked":
@@ -1495,6 +1584,30 @@ def set_model_override(
         "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
         "model_override_set", {"model": model, "provider": provider},
         ("model_override", "provider_override"), archived_msg="cannot set model override",
+    )
+
+
+def set_executor(
+    conn: sqlite3.Connection, task_id: str, executor: Optional[str],
+    sandbox: Optional[str] = None,
+) -> bool:
+    """Set (``hermes``/empty clears BOTH) the per-task coding executor.
+
+    Allowed while ``running`` — like ``set_model_override`` it applies on the
+    NEXT dispatch, which is the "this card keeps failing under the built-in
+    worker, try it under Claude Code" recovery flow (set, then reclaim/retry).
+    """
+    executor, sandbox = _validate_executor(executor, sandbox)
+    return _set_task_override(
+        conn, task_id,
+        "UPDATE tasks SET executor = ?, executor_sandbox = ? WHERE id = ?", (executor, sandbox),
+        "executor_set",
+        {
+            "executor": executor,
+            # Resolved so the event records the level actually enforced.
+            "sandbox": _executor_sandbox_for_event(executor, sandbox),
+        },
+        ("executor", "executor_sandbox"), archived_msg="cannot set executor",
     )
 
 
@@ -3119,6 +3232,73 @@ def edit_task(
             )
     notify_task_updated(conn, task_id, changed_fields, board=board)
     return True
+
+
+def defer_task(
+    conn: sqlite3.Connection, task_id: str, *, not_before: float, reason: Optional[str] = None,
+    expected_run_id: Optional[int] = None, metadata: Optional[dict] = None,
+) -> bool:
+    """Re-queue a ``running`` task for a LATER dispatch (defer-on-429).
+
+    This is deliberately NOT ``block_task``. A deferral is not a blocker:
+
+    * It needs no human. ``blocked`` would put a card on Joey's desk that resolves
+      itself when a quota bucket rolls over.
+    * It must not consume the consecutive-failure budget. The worker did nothing
+      wrong — the provider was capped — so ``_record_task_failure`` would trip the
+      circuit breaker after two capped days and give up on healthy work.
+    * It must not count toward unblock-loop detection. A weekly-capped model would
+      otherwise escalate a perfectly fine card to ``triage``.
+
+    So the card goes back to its source lane (``ready``/``review``) with
+    ``not_before`` set; ``_lane_rows`` skips it until the clock passes. The run is
+    closed with outcome ``deferred`` so attempt history shows what happened.
+
+    Returns True when the task transitioned.
+    """
+    when = int(float(not_before))
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        retry_status = (
+            _retry_status_for_run(conn, task_id, row["current_run_id"])
+            if row["status"] == "running" else "ready"
+        )
+        sql = (
+            "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL, not_before = ? "
+            "WHERE id = ? AND status IN ('running', 'ready', 'review')"
+        )
+        params: tuple = (retry_status, when, task_id)
+        if expected_run_id is not None:
+            sql += " AND current_run_id = ?"
+            params = (*params, int(expected_run_id))
+        if conn.execute(sql, params).rowcount != 1:
+            return False
+        run_id = _end_or_synthesize_run(
+            conn, task_id, outcome="deferred", status=retry_status, summary=reason,
+            metadata=metadata, synthesize=bool(reason),
+        )
+        _append_event(
+            conn, task_id, "deferred",
+            {"not_before": when, "reason": reason, "retry_status": retry_status},
+            run_id=run_id,
+        )
+    return True
+
+
+def clear_task_deferral(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Drop a ``not_before`` gate so the task is immediately dispatchable again
+    (operator override / an unblock that should not wait out a stale reset)."""
+    with write_txn(conn):
+        changed = conn.execute(
+            "UPDATE tasks SET not_before = NULL WHERE id = ? AND not_before IS NOT NULL",
+            (task_id,),
+        ).rowcount
+    return changed == 1
 
 
 def block_task(

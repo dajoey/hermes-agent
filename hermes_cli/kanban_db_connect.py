@@ -887,6 +887,22 @@ _LATER_TASK_COLUMNS = (
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Earliest epoch-seconds this task may be dispatched. Set by the defer-on-429
+    # path when an unattended worker's primary is rate-limited until a known reset:
+    # the card returns to ``ready`` but the dispatcher skips it until the clock
+    # passes, instead of respawning a worker that will 429 again immediately.
+    # NULL (the common case) = dispatchable now.
+    ("not_before", "not_before INTEGER"),
+    # Which harness executes this card: NULL/'hermes' = the built-in Hermes
+    # worker (unchanged); 'claude-code'/'codex'/'opencode'/'agy' = the
+    # dispatcher runs ``hermes kanban run-executor <id>`` instead, which drives
+    # that CLI once in print mode with the card as prompt. See kanban_executors.
+    ("executor", "executor TEXT"),
+    # Provider-neutral sandbox level for the harness above: 'read-only',
+    # 'workspace-write' or 'danger-full-access'. NULL resolves to
+    # workspace-write — full access is never the default and must be asked for
+    # on the card explicitly.
+    ("executor_sandbox", "executor_sandbox TEXT"),
 )
 
 _NOTIFY_SUB_COLUMNS = (
