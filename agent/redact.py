@@ -240,6 +240,35 @@ _ENV_ASSIGN_LOWER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Bare source-code assignment: ``token = "<opaque>"`` / ``api_key = '<opaque>'``.
+# The lowercase ENV pass (_ENV_ASSIGN_LOWER_RE) deliberately skips a bare
+# ``token=``/``password=`` (prose, URLs, form bodies — #77484), but that leaves
+# Python/JS source assignments unprotected: a browser-tool payload echoing
+# ``token = "<64-char hex>"`` into a worker log leaked a LIVE authenticator
+# verbatim (secops kanban t_55cbb9fe, 2026-09-10).
+#
+# Narrow on purpose — four guards together separate a real assignment from
+# prose and URL query params:
+#   1. FULL name is exactly api_key/key/token/secret/password (word-bounded),
+#      never an embedded ``my_token`` / ``tokenizer``;
+#   2. ``=`` with surrounding whitespace (``token = `` not ``token=``);
+#   3. a QUOTED, whitespace-free value (single or double quotes) — a credential
+#      never contains whitespace, so ``token = "Answer: validation failed"``
+#      prose stays readable; ``:`` and ``/`` are excluded too (ISO timestamps,
+#      ``host:port``, header pairs — same carve-out as _QUOTED_USER_PASS_RE);
+#   4. the value passes _looks_like_opaque_credential() (so ``token = "CPU"``
+#      and ``token = "local"`` stay readable).
+# The value is a bare credential (no vendor prefix), so it is masked with full
+# ``***``, not _mask_token's head/tail mask — the head chars are pure secret
+# (same rationale as _ARGV_CRED_RE).
+_BARE_CODE_ASSIGN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(api_key|key|token|secret|password)(\s+=\s+)(['\"])([^'\"\s:/\\]+)\3",
+    re.IGNORECASE,
+)
+_BARE_CODE_ASSIGN_HINT_RE = re.compile(
+    r"(?:api_key|key|token|secret|password)\s+=\s+['\"]", re.IGNORECASE,
+)
+
 # Positional-argument credentials: the secret is an ARGV token, not a
 # ``key=value`` pair, so every assignment-shaped pattern above misses it.
 # Real leak (dajoey homelab, 2026-09-03): ``sshpass -p '<pw>' ssh host``
@@ -960,6 +989,13 @@ def _assignment_sub(render, *, check_keyword: bool):
     return _sub
 
 
+def _redact_bare_code_assign(m):
+    """Mask opaque bare ``token = "<secret>"`` source assignments (see _BARE_CODE_ASSIGN_RE)."""
+    if not _looks_like_opaque_credential(m.group(4)):
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}{m.group(3)}***{m.group(3)}"
+
+
 def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     """ENV / config / JSON / YAML assignment passes (skipped for code files).
 
@@ -996,6 +1032,13 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         if _CFG_SECRET_WORD_RE.search(text):
             text = _sub_outside_urls(_CFG_DOTTED_RE, _redact_env, text)
             text = _sub_outside_urls(_CFG_ANCHORED_RE, _redact_env, text)
+        # Bare source-code assignment (``token = "<opaque>"``): the lowercase
+        # ENV pass above skips a bare ``token=`` by design (#77484), so this
+        # narrower quoted+spaced+opaque shape is the only thing that catches a
+        # Python/JS literal credential (secops kanban t_55cbb9fe). URL spans
+        # are exempted like the other assignment passes.
+        if _BARE_CODE_ASSIGN_HINT_RE.search(text):
+            text = _sub_outside_urls(_BARE_CODE_ASSIGN_RE, _redact_bare_code_assign, text)
 
     if ":" in text and '"' in text:
         text = _JSON_FIELD_RE.sub(

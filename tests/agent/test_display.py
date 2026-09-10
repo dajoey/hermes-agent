@@ -362,6 +362,15 @@ class TestTerminalCommandArgRedaction:
         )
         assert self.FAKE not in str(safe)
 
+    def test_bare_token_assignment_masked(self):
+        # Bare ``token = "<opaque>"`` source assignment (secops t_55cbb9fe):
+        # the lowercase ENV pass skips a bare ``token=`` (#77484), so a
+        # spaced+quoted literal needs the dedicated _BARE_CODE_ASSIGN_RE pass.
+        safe = redact_tool_args_for_display(
+            "browser_exec", {"code": f'token = "{self.FAKE}"'}
+        )
+        assert self.FAKE not in str(safe)
+
     def test_masked_in_the_rendered_preview_line(self):
         cmd = f'curl -H "Authorization: Bearer {self.FAKE}" http://h/api'
         preview = build_tool_preview("terminal", {"command": cmd})
@@ -442,10 +451,11 @@ class TestKnownUncoveredCredentialShapes:
     limits of the assignment regexes, and each is a consequence of a
     documented carve-out:
 
-      * ``token = "v"`` (spaces around ``=``) and ``password="v"`` as a
-        Python kwarg need MID-LINE matching for a lowercase bare key.
-        _CFG_ANCHORED_RE is deliberately line-anchored (carve-out 3 at its
-        definition) so conversational ``I have password=foo`` is left alone.
+      * ``password="v"`` as a Python kwarg needs MID-LINE matching for a
+        lowercase bare key. _CFG_ANCHORED_RE is deliberately line-anchored
+        (carve-out 3 at its definition) so conversational ``I have
+        password=foo`` is left alone. (The spaced ``token = "v"`` form is now
+        covered by _BARE_CODE_ASSIGN_RE — secops kanban t_55cbb9fe.)
       * ``TOKEN: "v"`` — _YAML_ASSIGN_RE's ``(?!['"])`` lookahead defers
         quoted values to _JSON_FIELD_RE, which only fires on a clean
         ``"key": "value"`` JSON shape, not a YAML-with-quotes line.
@@ -461,7 +471,6 @@ class TestKnownUncoveredCredentialShapes:
     FAKE = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
 
     @pytest.mark.parametrize("shape", [
-        'token = "{v}"',
         'authenticate(username="u", password="{v}")',
         'TOKEN: "{v}"',
     ])
