@@ -21,6 +21,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_executors as kx
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -361,23 +362,31 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
     with kbc.connect_closing() as conn:
-        task_id = kb.create_task(
-            conn, title=args.title, body=body, assignee=args.assignee,
-            created_by=args.created_by or _profile_author(),
-            workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
-            project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
-            parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
-            idempotency_key=getattr(args, "idempotency_key", None),
-            max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
-            max_retries=max_retries, model_override=getattr(args, "model_override", None),
-            provider_override=getattr(args, "provider_override", None),
-            goal_mode=bool(getattr(args, "goal_mode", False)),
-            goal_max_turns=getattr(args, "goal_max_turns", None),
-            completion_contract=getattr(args, "completion_contract", None),
-            initial_status=getattr(args, "initial_status", "running"),
-            creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
-                             if is_dispatcher_owned_worker_context() else None),
-        )
+        try:
+            task_id = kb.create_task(
+                conn, title=args.title, body=body, assignee=args.assignee,
+                created_by=args.created_by or _profile_author(),
+                workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
+                project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
+                parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
+                idempotency_key=getattr(args, "idempotency_key", None),
+                max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
+                max_retries=max_retries, model_override=getattr(args, "model_override", None),
+                provider_override=getattr(args, "provider_override", None),
+                goal_mode=bool(getattr(args, "goal_mode", False)),
+                goal_max_turns=getattr(args, "goal_max_turns", None),
+                completion_contract=getattr(args, "completion_contract", None),
+                initial_status=getattr(args, "initial_status", "running"),
+                creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
+                                 if is_dispatcher_owned_worker_context() else None),
+                executor=getattr(args, "executor", None),
+                executor_sandbox=getattr(args, "executor_sandbox", None),
+            )
+        except ValueError as exc:
+            # Unknown executor / unsupported sandbox / bad override: a policy
+            # the card could never honour must fail HERE, loudly, not at
+            # dispatch time where it reads as a mysterious worker crash.
+            return _err(f"kanban: {exc}", 2)
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
         _print_json(_task_to_dict(task))
@@ -596,6 +605,53 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     else:
         print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
     return 0
+
+
+def _cmd_set_executor(args: argparse.Namespace) -> int:
+    executor = getattr(args, "executor", None)
+    sandbox = getattr(args, "executor_sandbox", None)
+    # 'none'/'-' and the literal 'hermes' all mean "restore the built-in worker".
+    if executor is not None and executor.strip().lower() in {"none", "-", "null", ""}:
+        executor = None
+    try:
+        with kbc.connect_closing() as conn:
+            ok = kb.set_executor(conn, args.task_id, executor, sandbox)
+    except (ValueError, RuntimeError) as exc:
+        return _err(f"kanban: {exc}", 2)
+    if not ok:
+        return _err(f"no such task: {args.task_id}")
+    name = kx.normalize_executor(executor)
+    if name:
+        print(
+            f"Set executor on {args.task_id}: {name} "
+            f"(sandbox={kx.resolve_sandbox(sandbox)}, applies on next dispatch)"
+        )
+    else:
+        print(f"Cleared executor on {args.task_id} (card runs on the built-in Hermes worker)")
+    return 0
+
+
+def _cmd_executors(args: argparse.Namespace) -> int:
+    rows = [kx.describe(spec) for spec in kx.catalog()]
+    if getattr(args, "json", False):
+        _print_json({"default_sandbox": kx.DEFAULT_SANDBOX, "executors": rows})
+        return 0
+    print(f"hermes            Built-in Hermes worker (default)  [always available]")
+    for row in rows:
+        mark = "✓" if row["available"] else "✗"
+        print(f"{row['name']:<17} {row['display_name']:<20} {mark} {row['detail']}")
+        print(f"{'':<17} sandboxes: {', '.join(row['sandboxes'])}")
+    print(f"\nDefault sandbox when a card does not say: {kx.DEFAULT_SANDBOX}")
+    print("Full access is never implicit — a card must set it explicitly.")
+    return 0
+
+
+def _cmd_run_executor(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_executor_run as ker
+
+    return ker.run_task_executor(
+        args.task_id, dry_run=bool(getattr(args, "dry_run", False)),
+    )
 
 
 def _cmd_reclaim(args: argparse.Namespace) -> int:
@@ -1321,6 +1377,8 @@ _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
+    "set-executor": _cmd_set_executor, "executors": _cmd_executors,
+    "run-executor": _cmd_run_executor,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
