@@ -223,7 +223,7 @@ def resolve_deferral(
             return None
         if not is_unattended_run() or is_latency_critical():
             return None
-        from agent.chat_completion_helpers import _RATE_LIMIT_FAILOVER_REASONS
+        from agent.fallback_cooldown import _RATE_LIMIT_FAILOVER_REASONS
         if reason not in _RATE_LIMIT_FAILOVER_REASONS:
             return None
         if not _primary_is_the_failure(agent):
