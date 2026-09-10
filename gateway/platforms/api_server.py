@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import itertools
 import json
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from functools import wraps
@@ -45,6 +46,15 @@ def _prefix_names_served_profile(profile: str) -> bool:
 _api_request_profile: ContextVar[Optional[str]] = ContextVar(
     "api_server_request_profile", default=None)
 
+# Generic (non-image) file attachments on the chat surfaces. Base64 inflates by 4/3, so a
+# 6 MiB file is exactly 8 MiB on the wire and still leaves ~2 MB of headroom under
+# MAX_REQUEST_BYTES for the rest of the JSON — raising this without raising that cap only
+# converts a clear ``file_too_large`` into a confusing body-level 413.
+_MAX_FILE_PART_BYTES = 6 * 1024 * 1024
+# Text files at or under this are inlined into the turn as well as cached. Deliberately below
+# MAX_NORMALIZED_TEXT_LENGTH so ``_cap_text`` never silently clips an inlined body.
+_MAX_FILE_PART_TEXT_INLINE_BYTES = 60 * 1024
+
 # /v1/capabilities static feature flags (order is part of the JSON shape).
 _STATIC_FEATURE_FLAGS = {
     "run_status": True, "run_events_sse": True, "run_stop": True, "run_steer": True,
@@ -54,6 +64,16 @@ _STATIC_FEATURE_FLAGS = {
     "reasoning_streaming": True,
     "admin_config_rw": False, "jobs_admin": False, "memory_write_api": False,
     "skills_api": True, "audio_api": False, "realtime_voice": False,
+    # Non-image file attachments on /v1/chat/completions, /v1/responses and the session-chat
+    # routes: an OpenAI ``file``/``input_file`` content part with base64 ``file_data``.
+    "file_attachments": {
+        "enabled": True,
+        "content_part_types": ["file", "input_file"],
+        "encoding": "base64",
+        "max_bytes": _MAX_FILE_PART_BYTES,
+        "text_inline_max_bytes": _MAX_FILE_PART_TEXT_INLINE_BYTES,
+        "agent_sees": "cached_path",
+        "server_side_file_ids": False},
     "session_continuity_header": "X-Hermes-Session-Id",
     "session_key_header": "X-Hermes-Session-Key"}
 # /v1/capabilities "endpoints" table: name -> (method, path[, feature]). An entry naming a
@@ -436,9 +456,167 @@ def _normalize_image_part(part: dict[str, Any]) -> dict[str, Any]:
     return image_part
 
 
+def _decode_file_part(part: Dict[str, Any]) -> tuple[bytes, str, str]:
+    """Decode one OpenAI ``file`` / ``input_file`` content part -> ``(data, filename, mime)``.
+
+    Accepts both spellings: Chat Completions nests the payload under ``file``
+    (``{"file": {"filename", "file_data"}}``), Responses puts the same keys top-level.
+    ``file_data`` is a ``data:<mime>;base64,<payload>`` URL or a bare base64 payload.
+
+    Server-side references (``file_id`` / ``file_url``) are rejected rather than ignored: this
+    gateway has no file store to resolve them against, and silently dropping the part would
+    hand the agent a turn that talks about an attachment it cannot see.
+
+    Raises ``ValueError("<code>:<message>")`` with codes ``unsupported_file_reference``,
+    ``invalid_file_part``, ``file_too_large``.
+    """
+    import base64
+    import binascii
+
+    nested = part.get("file")
+    source: Dict[str, Any] = nested if isinstance(nested, dict) else part
+    for ref_key in ("file_id", "file_url"):
+        if source.get(ref_key) or part.get(ref_key):
+            raise ValueError(
+                f"unsupported_file_reference:{ref_key} is not supported — this server has no "
+                "file store. Send the bytes inline as base64 'file_data'.")
+    raw = source.get("file_data") or source.get("data")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("invalid_file_part:File parts must include base64 'file_data'.")
+    raw = raw.strip()
+    declared_mime = ""
+    if raw[:5].lower() == "data:":
+        header, _, payload = raw.partition(",")
+        if not payload:
+            raise ValueError("invalid_file_part:Malformed data URL in 'file_data'.")
+        meta = header[5:]
+        if not meta.lower().endswith(";base64"):
+            raise ValueError("invalid_file_part:'file_data' data URLs must be base64-encoded.")
+        declared_mime = meta[:-len(";base64")].split(";")[0].strip().lower()
+        raw = payload
+    # Tolerate MIME-style line wrapping, then reject on the ENCODED length: decoding first
+    # would allocate the hostile payload we are trying to refuse.
+    raw = "".join(raw.split())
+    if len(raw) > (_MAX_FILE_PART_BYTES // 3 + 1) * 4:
+        raise ValueError(f"file_too_large:File exceeds the {_MAX_FILE_PART_BYTES}-byte cap.")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("invalid_file_part:'file_data' is not valid base64.") from None
+    if not data:
+        raise ValueError("invalid_file_part:File part carries no data.")
+    if len(data) > _MAX_FILE_PART_BYTES:
+        raise ValueError(f"file_too_large:File exceeds the {_MAX_FILE_PART_BYTES}-byte cap.")
+    filename = source.get("filename") or part.get("filename") or ""
+    if not isinstance(filename, str):
+        raise ValueError("invalid_file_part:'filename' must be a string.")
+    return data, filename.strip(), declared_mime
+
+
+# Content-hash -> cached path, so a stateless client replaying the same attachment in its
+# conversation history reuses one cache file instead of writing a fresh copy per turn.
+# Keyed by profile as well: cache dirs are per-profile and a cross-profile hit would hand the
+# agent a path outside its own tree. Bounded; the mapped file is re-checked before reuse
+# because the 24h cache cleanup can delete it out from under us.
+_FILE_PART_CACHE_MAX_ENTRIES = 256
+_file_part_cache: "OrderedDict[tuple[str, str], tuple[str, str, str]]" = OrderedDict()
+_file_part_cache_lock = threading.Lock()
+
+
+def _file_part_cache_get(key: tuple[str, str]) -> Optional[tuple[str, str, str]]:
+    """Cached ``(path, media_type, display_name)`` when the file is still on disk, else None."""
+    with _file_part_cache_lock:
+        hit = _file_part_cache.get(key)
+        if hit is None:
+            return None
+        if not os.path.exists(hit[0]):
+            _file_part_cache.pop(key, None)
+            return None
+        _file_part_cache.move_to_end(key)
+        return hit
+
+
+def _file_part_cache_put(key: tuple[str, str], value: tuple[str, str, str]) -> None:
+    with _file_part_cache_lock:
+        _file_part_cache[key] = value
+        _file_part_cache.move_to_end(key)
+        while len(_file_part_cache) > _FILE_PART_CACHE_MAX_ENTRIES:
+            _file_part_cache.popitem(last=False)
+
+
+async def _materialize_file_parts(content: Any) -> Any:
+    """Cache every ``file`` / ``input_file`` part to the profile's media cache and replace it
+    with a ``text`` part naming the agent-visible path (small text files are inlined too).
+
+    This is the seam that makes a non-image attachment work on the chat surfaces. The agent
+    pipeline speaks ``text`` and ``image_url`` and nothing else, so an uploaded file becomes
+    bytes on disk plus the SAME context note ``run_inbound`` prepends for a Telegram / Slack /
+    Discord document — one contract for "the user sent a file", not a second one per surface.
+
+    Returns ``content`` untouched when it holds no file parts (so the hot text/image path is
+    unchanged). Raises ``ValueError("<code>:<message>")`` like ``_normalize_multimodal_content``.
+    """
+    if not isinstance(content, list):
+        return content
+    if not any(isinstance(p, dict) and str(p.get("type") or "").strip().lower() in _FILE_PART_TYPES
+               for p in content):
+        return content
+    from gateway.platforms.base import _TEXT_INJECT_EXTENSIONS, cache_media_bytes_async
+    from gateway.run import _build_document_context_note
+
+    profile = _api_request_profile.get() or "default"
+    normalized: List[Any] = []
+    for part in _cap_list(content):
+        if not (isinstance(part, dict)
+                and str(part.get("type") or "").strip().lower() in _FILE_PART_TYPES):
+            normalized.append(part)
+            continue
+        data, filename, declared_mime = _decode_file_part(part)
+        # Include the caller-supplied name/MIME in the key: the same bytes sent as
+        # ``notes.txt`` and ``notes.bin`` classify differently and must not share an entry.
+        cache_key = (
+            profile,
+            hashlib.sha256(
+                b"\x00".join((data, filename.encode(), declared_mime.encode()))).hexdigest())
+        hit = _file_part_cache_get(cache_key)
+        if hit is not None:
+            path, media_type, display_name = hit
+        else:
+            try:
+                cached = await cache_media_bytes_async(
+                    data, filename=filename, mime_type=declared_mime)
+            except ValueError as exc:
+                raise ValueError(f"file_rejected:{exc}") from None
+            if cached is None:
+                # cache_media_bytes only returns None for a part that CLAIMS an image type and
+                # fails the magic-byte check — a mislabeled upload, not a generic file.
+                raise ValueError(
+                    "file_rejected:Attachment declares an image type but its bytes are not an "
+                    "image. Send it with its real MIME type or filename extension.")
+            path, media_type, display_name = cached.path, cached.media_type, cached.display_name
+            _file_part_cache_put(cache_key, (path, media_type, display_name))
+        inlined = ""
+        ext = os.path.splitext(display_name)[1].lower()
+        is_text = ext in _TEXT_INJECT_EXTENSIONS or media_type.startswith("text/")
+        if is_text and len(data) <= _MAX_FILE_PART_TEXT_INLINE_BYTES:
+            # Extension/MIME gate, never a blind UTF-8 decode: PDF/zip/docx all start with
+            # decodable ASCII. Same rule the platform adapters apply.
+            with suppress(UnicodeDecodeError):
+                inlined = data.decode("utf-8")
+        note = _build_document_context_note(
+            display_name, path, media_type, content_inlined=bool(inlined))
+        text = f"{note}\n[Content of {display_name}]:\n{inlined}" if inlined else note
+        normalized.append({"type": "text", "text": _cap_text(text)})
+    return normalized
+
+
 def _normalize_multimodal_content(content: Any) -> Any:
     """Validate multimodal content: a plain string when text-only, else canonical ``text`` /
     ``image_url`` parts (native OpenAI vision shape; Anthropic conversion happens downstream).
+
+    File parts must already have been materialized by ``_materialize_file_parts``; reaching
+    one here means a caller skipped that step, so it still raises rather than dropping the
+    attachment silently.
 
     Raises ``ValueError("<code>:<message>")`` with codes ``unsupported_content_type`` (file
     parts, non-image data URLs, unknown types), ``invalid_image_url``, ``invalid_content_part``.
@@ -483,26 +661,30 @@ def _normalize_multimodal_content(content: Any) -> Any:
 
 
 def _content_has_visible_payload(content: Any) -> bool:
-    """True when content has any text or image attachment.  Used to reject empty turns."""
+    """True when content has any text, image, or file attachment. Used to reject empty turns —
+    a file-only turn (an attachment with no caption) is a legitimate message, so file parts
+    count here even though they are gone by the time normalization runs."""
     if isinstance(content, str):
         return bool(content.strip())
     if isinstance(content, list):
         for part in content:
             if isinstance(part, dict):
                 ptype = str(part.get("type") or "").strip().lower()
-                if ptype in _IMAGE_PART_TYPES or (
+                if ptype in _IMAGE_PART_TYPES or ptype in _FILE_PART_TYPES or (
                         ptype in _TEXT_PART_TYPES and str(part.get("text") or "").strip()):
                     return True
     return False
 
 
 def _multimodal_validation_error(exc: ValueError, *, param: str) -> web.Response:
-    """Translate a ``_normalize_multimodal_content`` ValueError into a 400 response."""
+    """Translate a ``_normalize_multimodal_content`` / ``_materialize_file_parts`` ValueError
+    into an error response. File-size rejections are 413, everything else 400."""
     raw = str(exc)
     code, _, message = raw.partition(":")
     if not message:
         code, message = "invalid_content_part", raw
-    return _error_response(message, 400, code=code, param=param)
+    status = 413 if code == "file_too_large" else 400
+    return _error_response(message, status, code=code, param=param)
 
 
 def _reap_disconnected_agent_processes(
@@ -571,13 +753,14 @@ def _clear_turn_process_ownership(agent: Any) -> None:
     agent._gateway_turn_process_epoch = None
 
 
-def _session_chat_user_message(body: dict[str, Any], *, param: str = "message") -> tuple[Any, Optional[web.Response]]:
-    """Parse and normalize session chat ``message`` / ``input`` like chat completions."""
+async def _session_chat_user_message(body: dict[str, Any], *, param: str = "message") -> tuple[Any, Optional[web.Response]]:
+    """Parse and normalize session chat ``message`` / ``input`` like chat completions.
+    File parts are cached to disk and folded into text before normalization."""
     user_message = body.get("message") or body.get("input")
     if not _content_has_visible_payload(user_message):
         return None, _error_response("Missing 'message' field", 400, code="missing_message")
     try:
-        return _normalize_multimodal_content(user_message), None
+        return _normalize_multimodal_content(await _materialize_file_parts(user_message)), None
     except ValueError as exc:
         return None, _multimodal_validation_error(exc, param=param)
 
@@ -2494,8 +2677,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         safe_keys = (
             "id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name",
             "timestamp", "token_count", "finish_reason", "reasoning", "reasoning_content",
-            "display_kind")
-        return {key: message.get(key) for key in safe_keys if key in message}
+            "display_kind", "usage")
+        payload = {key: message.get(key) for key in safe_keys if key in message}
+        # ``token_count`` is a legacy column no writer ever filled (measured null on every row).
+        # Rather than leave it dead, mirror the row's own output_tokens into it so a client that
+        # reads the old field gets the turn's real completion count; ``usage`` carries the full
+        # block. Never synthesized: a row with no persisted usage keeps token_count null.
+        usage = message.get("usage")
+        if payload.get("token_count") is None and isinstance(usage, dict):
+            output_tokens = usage.get("output_tokens")
+            if isinstance(output_tokens, int) and not isinstance(output_tokens, bool):
+                payload["token_count"] = output_tokens
+        return payload
 
     async def _read_json_body(self, request: web.Request) -> tuple[dict[str, Any], Optional[web.Response]]:
         try:
@@ -2837,7 +3030,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         body, err = await self._read_json_body(request)
         if err:
             return None, err
-        user_message, err = _session_chat_user_message(body)
+        user_message, err = await _session_chat_user_message(body)
         if err is not None:
             return None, err
         try:

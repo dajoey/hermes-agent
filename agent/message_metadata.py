@@ -10,6 +10,12 @@ from typing import Any, List, Mapping, MutableMapping, Optional, TypeVar
 from agent.conversation_compression_archive import MERGED_DURABLE_ROWS, RETIRED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS
 
 
+# Live-message key carrying one response's provider usage (agent/turn_usage.py publishes it,
+# ``build_assistant_message`` claims it) on its way to the durable ``messages.usage`` column.
+# The ``_`` prefix is load-bearing: every send path strips ``_``-prefixed keys, so this record
+# is display-only and can never reach a provider or influence context-pressure math.
+TURN_USAGE_MESSAGE_KEY = "_turn_usage"
+
 # These fields describe Hermes' durable record and timeline display, not
 # provider-visible message content. The request builder strips them from every
 # outgoing copy and the token estimator ignores them: one set, so an estimate
@@ -46,7 +52,9 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
     {"timestamp", "display_kind", "display_metadata", "_row_id", "_submit_row_session_id",
      MERGED_TURN_PREFIX, MESSAGE_UID, ABSORBED_MESSAGE_UIDS, TOOL_CALL_UIDS, TOOL_CALL_UID,
      # The alternation repair's row counts: an in-place compaction reads them off the live dict.
-     MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS, RETIRED_DURABLE_ROWS}
+     MERGED_DURABLE_ROWS, UNNAMED_DURABLE_ROWS, RETIRED_DURABLE_ROWS,
+     # One response's provider usage in flight to the durable messages.usage column (agent/turn_usage.py).
+     TURN_USAGE_MESSAGE_KEY}
 ) | REPAIR_BOOKKEEPING_FIELDS
 
 

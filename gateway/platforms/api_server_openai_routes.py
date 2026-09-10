@@ -827,7 +827,8 @@ class OpenAICompatRoutesMixin:
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _api_request_profile, _chat_usage_payload, _coerce_request_bool,
             _content_has_visible_payload, _derive_chat_session_id, _error_response, _invalid_request,
-            _openai_error, _redact_api_error_text, _resolve_media_to_data_urls)
+            _materialize_file_parts, _openai_error, _redact_api_error_text,
+            _resolve_media_to_data_urls)
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
         if limited is not None:
@@ -843,6 +844,15 @@ class OpenAICompatRoutesMixin:
             return _invalid_request("Missing or invalid 'messages' field")
         stream = _coerce_request_bool(body.get("stream"), default=False)
 
+        # Local file-attachments port: materialize file parts before parsing. Upstream's
+        # normalizer rejects raw ``file``/``input_file`` parts and its parse helper is sync
+        # upstream code, so the materialization happens here, in the async route.
+        for _idx, _msg in enumerate(messages):
+            if isinstance(_msg, dict) and isinstance(_msg.get("content"), list):
+                try:
+                    _msg["content"] = await _materialize_file_parts(_msg["content"])
+                except ValueError as exc:
+                    return _multimodal_validation_error(exc, param=f"messages[{_idx}].content")
         system_prompt, conversation_messages, messages_err = _parse_chat_messages(messages)
         if messages_err is not None:
             return messages_err
@@ -1327,8 +1337,8 @@ class OpenAICompatRoutesMixin:
         """POST /v1/responses — OpenAI Responses API format."""
         from gateway.platforms.api_server import (
             ThreadSafeAsyncQueue, _coerce_request_bool,
-            _error_response, _invalid_request, _redact_api_error_text,
-            _resolve_media_to_data_urls, _responses_usage_payload)
+            _error_response, _invalid_request, _materialize_file_parts,
+            _redact_api_error_text, _resolve_media_to_data_urls, _responses_usage_payload)
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
         if limited is not None:
@@ -1349,6 +1359,21 @@ class OpenAICompatRoutesMixin:
         store = _coerce_request_bool(body.get("store"), default=True)
         if conversation and previous_response_id:
             return _error_response("Cannot use both 'conversation' and 'previous_response_id'", 400)
+        # Local file-attachments port: materialize file parts in the request body before the
+        # admissions flow parses it. Upstream's Responses parse helpers are sync upstream code
+        # (they run inside prepare_context), so the materialization happens here, in the
+        # async route, with the same per-index error shape the inline parser used to produce.
+        for _field, _items in (("input", body.get("input")),
+                               ("conversation_history", body.get("conversation_history"))):
+            if not isinstance(_items, list):
+                continue
+            for _idx, _item in enumerate(_items):
+                if isinstance(_item, dict) and isinstance(_item.get("content"), list):
+                    try:
+                        _item["content"] = await _materialize_file_parts(_item["content"])
+                    except ValueError as exc:
+                        return _multimodal_validation_error(
+                            exc, param=f"{_field}[{_idx}].content")
         stream = _coerce_request_bool(body.get("stream"), default=False)
         durable_key, idempotency_scope, idempotency_key, replayed = await self._responses_durable_replay(
             request, body, stream)
