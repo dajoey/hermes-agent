@@ -119,14 +119,25 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-_WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+# Raised 4 GiB -> 6 GiB (kanban t_d210a6ed, 2026-09-10): 6 OOM kills / 48h all
+# showed the cgroup's summed rss landing right at the OLD 4 GiB boundary
+# (e.g. anon-rss 3869756kB + siblings), killing legitimately busy workers
+# (an Android emulator + test runner, a live pytest suite) rather than a
+# runaway. 6 GiB is still <= half of physical RAM on every host this has been
+# measured on (jobunthree: 62.7 GiB total, so the derived candidate below caps
+# at min(6 GiB, 31 GiB) = 6 GiB) and the separate host-wide
+# `_memory_pressure_level()` gate in `_tick_spawn_budget` already throttles
+# NEW spawns under real memory pressure, so this raise does not remove that
+# defense — it only gives an individual worker more headroom before its own
+# scope self-kills it.
+_WORKER_MEMORY_MAX_CAP_BYTES = 6 * 1024 * 1024 * 1024
 
 
 def _worker_memory_max_bytes() -> int:
     """Finite per-worker cgroup limit that can never widen host risk.
     ``TERMINAL_LOCAL_MEMORY_MAX_MB`` is honored only when it *tightens* the safe
     bound (min of the gateway's cgroup-v2 ``memory.max`` and half of physical RAM,
-    capped at 4 GiB), so an oversized override cannot exceed the enclosing slice.
+    capped at 6 GiB), so an oversized override cannot exceed the enclosing slice.
 
     The proposed local-memory-guard environment override is honored when it tightens the safe bound, so this
     isolation composes with PR #57121 instead of inventing a second knob.
