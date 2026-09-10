@@ -217,6 +217,17 @@ _SPECS = [
              help="Initial card status. Use 'blocked' for cards "
                   "that require immediate human ops (R3 gate) "
                   "to skip the brief running-to-blocked transition."),
+        _arg("--executor", dest="executor",
+             help="Which harness executes this card: hermes (default — the "
+                  "built-in Hermes worker), or a coding CLI run once in print "
+                  "mode with the card as its prompt: claude-code, codex, "
+                  "opencode, agy. See `hermes kanban executors`."),
+        _arg("--executor-sandbox", dest="executor_sandbox",
+             help="Containment for --executor: read-only | workspace-write | "
+                  "danger-full-access. Default is workspace-write (the harness "
+                  "writes inside its own workspace and nowhere else); "
+                  "danger-full-access is never implicit and must be named here. "
+                  "A harness that cannot enforce the level refuses the card."),
         _json_flag(help="Emit JSON output"),
     ], help="Create a new task"),
     _cmd("swarm", [
@@ -257,6 +268,27 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-executor", [
+        _TASK_ID,
+        _arg("executor", nargs="?",
+             help="Harness for this card: hermes (clears the override and "
+                  "restores the built-in worker), claude-code, codex, "
+                  "opencode, agy"),
+        _arg("--sandbox", dest="executor_sandbox",
+             help="read-only | workspace-write | danger-full-access "
+                  "(default: workspace-write). Cleared together with the executor."),
+    ], help="Set or clear a task's coding executor (takes effect on the next dispatch)"),
+    _cmd("executors", [_json_flag()],
+         help="List the coding harnesses a card can declare, and whether each is installed"),
+    _cmd("run-executor", [
+        _TASK_ID,
+        _arg("--dry-run", action="store_true",
+             help="Resolve and print the plan (harness, sandbox, argv, prompt "
+                  "size) without running anything"),
+    ], help=(
+        "Run one card through its declared coding harness. Normally launched by "
+        "the dispatcher; run it by hand to reproduce or debug an executor card."
+    )),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,
