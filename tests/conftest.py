@@ -75,7 +75,7 @@ _NATIVE_HERMES_PARENT = _get_platform_default_hermes_home().parent
 
 
 def _hermes_home_points_at_production(value: str) -> bool:
-    """True when a pre-set HERMES_HOME resolves to the real production root.
+    """True when a pre-set HERMES_HOME resolves to (or inside) a real production root.
 
     Gateway-launched shells (and developer shells that ``export
     HERMES_HOME=~/.hermes``) hand pytest the PRODUCTION home. Historically
@@ -86,6 +86,19 @@ def _hermes_home_points_at_production(value: str) -> bool:
     scopes) in the live state.db and flipped its journal mode under the
     WAL-mode gateway writer. Only a genuinely custom (non-production)
     HERMES_HOME is honored now.
+
+    Anchored on ``hermes_state_guard._real_platform_state_roots()``, NOT on
+    ``Path.home()``. A profile/lane worker runs with ``HOME`` rebound to
+    ``{HERMES_HOME}/home``, which made the old ``Path.home() / ".hermes"``
+    anchor a phantom path two levels too deep — so both equality branches
+    missed, the sandbox declined to engage, and a lane-profile ``pytest
+    tests/gateway`` wrote the operator's live ``gateway_state.json``
+    (``hermes gateway status`` then reported a healthy gateway as down).
+
+    CONTAINMENT, not equality: any path at any depth inside a real root
+    counts as production. That also closes ``<root>/profiles/<lane>/home/...``
+    and worktree-shaped homes, which the two exact-equality branches could
+    never match.
     """
     if not value:
         return True
@@ -94,16 +107,19 @@ def _hermes_home_points_at_production(value: str) -> bool:
         # ``%LOCALAPPDATA%\hermes``, and a dev shell exporting that path used to be honored as
         # "custom", pinning import-time paths (``tui_gateway.server._hermes_home``) to the live
         # install so the state.db guard tripped on every store-touching test (#112692).
-        from hermes_state_guard import _real_platform_state_root
-
+        # Import-light and stdlib-only by construction, so this is safe during
+        # collection — unlike hermes_state, which caches DEFAULT_DB_PATH on import.
+        from hermes_state_guard import _real_platform_state_roots
         resolved = Path(value).expanduser().resolve()
-        real_root = _real_platform_state_root() or (Path.home() / ".hermes").resolve()
+        roots = _real_platform_state_roots()
     except Exception:
         return True
-    if resolved == real_root:
+    if not roots:
         return True
-    # Profile home directly under the production root: <root>/profiles/<name>
-    return resolved.parent.name == "profiles" and resolved.parent.parent == real_root
+    for root in roots:
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
 
 
 # ``import hermes_bootstrap`` (transitively: any entry-point module) runs
@@ -641,8 +657,13 @@ def _capture_real_kanban_root() -> Path:
         from hermes_constants import get_default_hermes_root
         return get_default_hermes_root().resolve()
     # No pre-existing HERMES_HOME: the real root is the platform default,
-    # NOT the sandbox tempdir now sitting in the env.
-    return (Path.home() / ".hermes").resolve()
+    # NOT the sandbox tempdir now sitting in the env. Anchored on the guard's
+    # multi-source root resolution rather than ``Path.home()``, which a
+    # profile/lane worker rebinds to ``{HERMES_HOME}/home`` (that made this
+    # deny-list point at a phantom path and protect nothing).
+    from hermes_state_guard import _real_platform_state_root
+    fallback = _real_platform_state_root()
+    return fallback if fallback is not None else (Path.home() / ".hermes").resolve()
 
 
 _REAL_KANBAN_ROOT = _capture_real_kanban_root()

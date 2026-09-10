@@ -23,20 +23,122 @@ except ImportError:  # pragma: no cover - stripped/scaffold installs only
 _STATE_DB_GUARD_BYPASS_ENV = "HERMES_STATE_DB_GUARD_BYPASS"
 
 
-def _real_platform_state_root() -> Optional[Path]:
-    """The REAL platform-default Hermes root. Avoids ``Path.home()`` /
-    ``hermes_constants`` (tests monkeypatch Path.home to a tempdir); ``expanduser``
-    reads HOME/passwd, which the conftest never rewrites."""
+#: Hermes rebinds ``HOME`` to ``{HERMES_HOME}/home`` for profile/lane workers, so
+#: ``expanduser("~")`` stops naming the OS user's home. Deriving the production root
+#: from it then yields a PHANTOM path two levels too deep
+#: (``~/.hermes/profiles/<lane>/home/.hermes``), which exists nowhere — every
+#: deny-list keyed on it matches nothing and the guard silently stops guarding.
+#: Recognising that shape is what keeps the real root reachable.
+_PROFILE_HOME_DIRNAME = "home"
+_PROFILES_DIRNAME = "profiles"
+#: Files that prove a directory is a real Hermes home (mirrors
+#: ``hermes_constants._HERMES_HOME_MARKERS``; duplicated to keep this module
+#: importable with stdlib only — it is imported during pytest collection).
+_HERMES_HOME_MARKERS = ("config.yaml", ".env", "state.db")
+
+
+def _root_for_home(home: Path) -> Path:
+    """The Hermes root a given OS home implies."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        return Path(base) / "hermes" if base else home / "AppData" / "Local" / "hermes"
+    return home / ".hermes"
+
+
+def _looks_like_hermes_root(path: Path) -> bool:
+    """True when *path* carries Hermes-home marker files."""
     try:
-        home = Path(os.path.expanduser("~"))
-        if sys.platform == "win32":
-            base = os.environ.get("LOCALAPPDATA", "").strip()
-            root = Path(base) / "hermes" if base else home / "AppData" / "Local" / "hermes"
-        else:
-            root = home / ".hermes"
-        return root.resolve()
-    except Exception:
+        return any((path / marker).exists() for marker in _HERMES_HOME_MARKERS)
+    except OSError:
+        return False
+
+
+def _root_from_profile_home(candidate: Path) -> Optional[Path]:
+    """``<root>/profiles/<name>/home`` -> ``<root>``, else None.
+
+    This is the shape ``HOME`` takes inside a Hermes profile/lane worker. The
+    parent chain is only trusted when it actually looks like a Hermes home, so
+    an unrelated ``.../profiles/x/home`` directory cannot inject a bogus root.
+    """
+    parent = candidate.parent          # <root>/profiles/<name>
+    if candidate.name != _PROFILE_HOME_DIRNAME or parent.parent.name != _PROFILES_DIRNAME:
         return None
+    root = parent.parent.parent        # <root>
+    return root if _looks_like_hermes_root(root) else None
+
+
+def _real_platform_state_roots() -> tuple[Path, ...]:
+    """Every REAL production Hermes root this process could be sitting next to.
+
+    Ordered by trust, deduped, most-trusted first. Avoids ``Path.home()`` /
+    ``hermes_constants`` (tests monkeypatch ``Path.home`` to a tempdir).
+
+    Sources, in order:
+
+    1. ``HERMES_REAL_HOME`` — Hermes stamps the OS user's home here precisely
+       because it rewrites ``HOME``; it is the one signal that survives that.
+    2. ``expanduser("~")`` / ``HOME`` — correct for ordinary shells and CI.
+    3. The POSIX passwd entry — correct even when ``HOME`` is rebound, and
+       independent of the environment entirely.
+    4. The root recovered from a profile-home-shaped ``HOME``
+       (``<root>/profiles/<lane>/home`` -> ``<root>``).
+
+    Returning a TUPLE rather than one path is deliberate: the callers are
+    deny-lists, and under a rebound ``HOME`` there is genuinely more than one
+    directory that must stay protected. Guessing a single winner is how the
+    lane-worker hole opened.
+    """
+    homes: list[Path] = []
+    roots: list[Path] = []
+
+    def _add(items: list[Path], value: Optional[Path]) -> None:
+        if value is None:
+            return
+        try:
+            resolved = value.resolve()
+        except OSError:
+            return
+        if resolved not in items:
+            items.append(resolved)
+
+    with_env = os.environ.get("HERMES_REAL_HOME", "").strip()
+    if with_env:
+        _add(homes, Path(with_env))
+    try:
+        _add(homes, Path(os.path.expanduser("~")))
+    except Exception:
+        pass
+    if sys.platform != "win32":
+        try:
+            import pwd  # windows-footgun: ok — POSIX-only module inside try/except
+
+            _add(homes, Path(pwd.getpwuid(os.getuid()).pw_dir))
+        except Exception:
+            pass
+
+    for home in homes:
+        # A profile/lane HOME hides the real root two levels up. Recover it FIRST:
+        # the root this home nominally implies is the phantom
+        # ``<root>/profiles/<lane>/home/.hermes``, so the recovered one is the
+        # only trustworthy answer for that home.
+        _add(roots, _root_from_profile_home(home))
+        _add(roots, _root_for_home(home))
+    # Roots that carry Hermes-home markers are real; keep them ahead of any
+    # speculative path so single-root callers get the one that matters.
+    return tuple(
+        sorted(roots, key=lambda p: 0 if _looks_like_hermes_root(p) else 1)
+    )
+
+
+def _real_platform_state_root() -> Optional[Path]:
+    """The single most-trusted REAL Hermes root, or None.
+
+    Kept for callers (and tests) that want one path. Guards must prefer
+    :func:`_real_platform_state_roots` — under a rebound ``HOME`` one path is
+    not enough.
+    """
+    roots = _real_platform_state_roots()
+    return roots[0] if roots else None
 
 
 #: Exported by the hermetic conftest alongside the HERMES_HOME redirect. Unlike
@@ -58,6 +160,30 @@ def _running_under_pytest() -> bool:
         or os.environ.get("PYTEST_VERSION")
         or os.environ.get(_TEST_ISOLATION_MARKER_ENV)
     )
+
+
+def _pytest_loaded_in_this_process() -> bool:
+    """True when pytest is imported in THIS interpreter.
+
+    Every env-carried signal (``PYTEST_*``, ``HERMES_TEST_ISOLATION``) dies to
+    ``@patch.dict(os.environ, {}, clear=True)`` — a common decorator that wipes the
+    whole environment for the duration of a test. That single decorator removes the
+    ``HERMES_HOME`` redirect and disarms every env-based guard *in the same
+    statement*, which is precisely the state in which a test writes to production.
+    Measured: 57 uses of ``clear=True`` in ``tests/gateway`` alone, and one of them
+    (``test_feishu.py::test_connect_websocket_sets_channel_ua_tag``) drove the
+    Feishu adapter's ``_mark_connected`` into the operator's live
+    ``gateway_state.json``.
+
+    ``sys.modules`` is not environment state, so it survives that decorator. It is
+    an in-process signal only: subprocess children are covered by the env marker and
+    the ancestry walk, both of which remain.
+
+    Deliberately NOT folded into ``_running_under_pytest``: that function is the
+    documented *env* predicate and is pinned by tests that assert it goes False when
+    the environment is scrubbed.
+    """
+    return "pytest" in sys.modules
 
 
 #: pytest launcher names, matched against each argv token's *basename* so
@@ -110,8 +236,13 @@ def _has_pytest_ancestor() -> bool:
 
 
 def _in_test_context() -> bool:
-    """Test run by environment or ancestry (memoised; env checked first)."""
-    return _running_under_pytest() or _has_pytest_ancestor()
+    """Test run by in-process import, environment, or ancestry (memoised parts last).
+
+    In-process ``sys.modules`` is checked FIRST because it is the only signal that
+    survives ``@patch.dict(os.environ, {}, clear=True)``, which strips the
+    ``HERMES_HOME`` redirect and every env-carried guard signal in one statement.
+    """
+    return _pytest_loaded_in_this_process() or _running_under_pytest() or _has_pytest_ancestor()
 
 
 def _is_production_state_db(resolved: Path, root: Path) -> bool:

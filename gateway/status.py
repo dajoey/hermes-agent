@@ -244,6 +244,67 @@ def _get_process_hermes_home() -> Path:
     return get_process_hermes_home()
 
 
+def _running_under_test_isolation() -> bool:
+    """True when this process is a pytest run, by any surviving signal.
+
+    Delegates to ``hermes_state_guard._in_test_context()`` so the identity-file
+    guard and the state.db guard arm under exactly the same conditions.
+
+    An env-var check alone is NOT sufficient here: ``@patch.dict(os.environ, {},
+    clear=True)`` (57 uses in ``tests/gateway`` alone) wipes ``HERMES_HOME`` and
+    every guard marker in one statement — the exact moment a test starts resolving
+    production paths. ``_in_test_context`` additionally checks ``sys.modules`` and
+    process ancestry, neither of which is environment state.
+    """
+    try:
+        from hermes_state_guard import _in_test_context
+        return _in_test_context()
+    except Exception:
+        return bool(os.environ.get("HERMES_TEST_ISOLATION", "").strip())
+
+
+def _refuse_identity_write_outside_sandbox(path: Path) -> None:
+    """Fail loudly when a test-context process aims an identity file at production.
+
+    Gateway identity files (``gateway_state.json``, ``gateway.pid``, locks, takeover
+    markers) resolve from ``HERMES_HOME`` *deliberately* bypassing the session
+    override — so when a test escapes the ``HERMES_HOME`` sandbox they land in the
+    operator's real home. That is not hypothetical: a lane-profile ``pytest
+    tests/gateway`` run overwrote the live ``gateway_state.json`` with a pytest PID
+    and a fixture's fake platform row, and ``hermes gateway status`` then reported a
+    demonstrably healthy gateway as "not running" until the next real status change.
+
+    Silent last-writer-wins is the worst outcome here, so this raises. It is a
+    backstop for the conftest sandbox (which is the actual fix), covering the whole
+    identity-file class rather than one filename.
+
+    DENY-list, not allow-list, for the same reason the kanban and state.db guards
+    are: test fixtures legitimately point identity files at sibling tempdirs outside
+    the current ``HERMES_HOME``, and an allow-list would reject those hermetic
+    writes. Only paths inside a REAL Hermes root are refused. Disarmed by
+    ``HERMES_STATE_DB_GUARD_BYPASS``, mirroring the state.db guard's escape hatch.
+    """
+    if not _running_under_test_isolation() or os.environ.get("HERMES_STATE_DB_GUARD_BYPASS"):
+        return
+    try:
+        resolved = Path(path).expanduser().resolve()
+        from hermes_state_guard import _real_platform_state_roots
+        roots = _real_platform_state_roots()
+    except Exception:
+        return
+    for root in roots:
+        if resolved == root or root in resolved.parents:
+            raise RuntimeError(
+                f"gateway identity write guard: refusing to write {resolved}, "
+                f"which is inside the REAL Hermes root ({root}). HERMES_HOME "
+                f"sandboxing has been bypassed — writing here corrupts the "
+                f"operator's live gateway state (`hermes gateway status` then "
+                f"reports a healthy gateway as down). Point HERMES_HOME at a "
+                f"tempdir, or export HERMES_STATE_DB_GUARD_BYPASS=1 if this "
+                f"write genuinely must be real."
+            )
+
+
 def _canonical_hermes_home(path: Path | str) -> Path:
     """Stable absolute HERMES_HOME path for persisted identity data."""
     return Path(path).expanduser().resolve(strict=False)
@@ -857,6 +918,9 @@ def _read_json_file(path: Path, *, bare_pid_ok: bool = False) -> Optional[dict[s
 
 
 def _write_json_file(path: Path, payload: dict[str, Any]) -> None:
+    # Choke point for every gateway identity file (runtime status, scoped locks,
+    # takeover/PID markers): guard here once instead of at each callsite.
+    _refuse_identity_write_outside_sandbox(path)
     atomic_json_write(path, payload, indent=None, separators=(",", ":"))
 
 
