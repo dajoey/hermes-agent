@@ -220,6 +220,12 @@ def _record_worker_exit(pid: int, raw_status: int) -> None:
             _recent_worker_exits.pop(_pid, None)
 
 
+def _worker_exit_reaped_at(pid: int) -> Optional[float]:
+    """Reap timestamp for ``pid`` from the recent-exits registry, if still cached."""
+    entry = _recent_worker_exits.get(int(pid))
+    return entry[1] if entry is not None else None
+
+
 def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     """``(kind, code)`` for a reaped worker PID: ``clean_exit`` (rc 0 while
     still ``running`` = protocol violation), ``rate_limited``
@@ -1149,6 +1155,40 @@ def _classify_dead_worker_exit(
     return _DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
+# Kanban t_d210a6ed (2026-09-10): 6 OOM kills in 48h ended as a silent
+# ``gave_up`` — zero comments, empty result — because a SIGKILL from the
+# kernel looked identical on the board to any other crash. Best-effort,
+# read-only ``journalctl -k`` lookup so the diagnosis lands on the card
+# itself instead of requiring a human to correlate `dmesg` by hand.
+_OOM_KILL_EVIDENCE_LOOKBACK_SECONDS = 15
+_OOM_KILL_EVIDENCE_MAX_LINES = 12
+
+
+def _find_oom_kill_evidence(unit_name: str, reaped_at: float, *, timeout: float = 5.0) -> Optional[str]:
+    """Kernel log lines naming ``unit_name`` around ``reaped_at``, or ``None``.
+
+    Purely diagnostic: any failure (no journald, no permission, timeout,
+    non-Linux, ``journalctl`` missing) returns ``None`` silently rather than
+    raising — a missing diagnostic must never block or slow dispatch.
+    """
+    if sys.platform != "linux":
+        return None
+    try:
+        since_ts = int(max(0, reaped_at - _OOM_KILL_EVIDENCE_LOOKBACK_SECONDS))
+        proc = subprocess.run(
+            ["journalctl", "-k", "--since", f"@{since_ts}", "-o", "cat", "--no-pager"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if proc.returncode != 0:
+            return None
+        lines = [ln for ln in proc.stdout.splitlines() if unit_name in ln]
+        if not lines:
+            return None
+        return "\n".join(lines[:_OOM_KILL_EVIDENCE_MAX_LINES])
+    except Exception:
+        return None
+
+
 @dataclass
 class _CrashSweep:
     """Everything ``detect_crashed_workers`` collects inside its reclaim txn."""
@@ -1205,6 +1245,22 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             )
             if cur.rowcount != 1:
                 continue
+            # kanban t_d210a6ed (2026-09-10): a SIGKILL'd worker used to reach
+            # ``gave_up`` with zero comments and an empty result — nothing on
+            # the board said an OOM kill (not a task fault) is what happened.
+            # Best-effort ``journalctl -k`` lookup, captured BEFORE the run is
+            # closed so the finding lands in durable run metadata/event
+            # payload too, not only the comment below.
+            oom_evidence: Optional[str] = None
+            oom_unit_name: Optional[str] = None
+            if dead.kind == "signaled" and dead.code == signal.SIGKILL:
+                pre_run_id = _kb._current_run_id(conn, row["id"])
+                if pre_run_id is not None:
+                    reaped_at = _worker_exit_reaped_at(pid) or time.time()
+                    oom_unit_name = f"hermes-worker-kanban-{row['id']}-run-{pre_run_id}"
+                    oom_evidence = _find_oom_kill_evidence(oom_unit_name, reaped_at)
+                    if oom_evidence:
+                        dead.event_payload["oom_kill"] = True
             run_id = _kb._end_run(
                 conn, row["id"],
                 outcome=dead.run_outcome, status=dead.run_outcome,
@@ -1212,6 +1268,16 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
+            if oom_evidence:
+                _kb._insert_comment(
+                    conn, row["id"], "dispatcher",
+                    "OOM kill, not a task fault — the worker's cgroup "
+                    f"({oom_unit_name}.scope) was killed by the kernel's "
+                    "memory-cgroup OOM killer, not by the task's own "
+                    "code. Evidence from `journalctl -k`:\n\n"
+                    f"```\n{oom_evidence}\n```",
+                    int(time.time()),
+                )
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
                 "assignee": row["assignee"],
@@ -1790,10 +1856,15 @@ def dispatch_profile_allowlist_summary() -> str:
 
 
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
+    # ``not_before`` mirrors _lane_rows: a card parked by defer-on-429 is correctly
+    # idle, not stuck. Counting it here would make health telemetry report
+    # "spawnable work exists, 0 spawned" every tick until the reset elapses —
+    # exactly the false stall alarm this predicate exists to avoid.
     rows = conn.execute(
         "SELECT DISTINCT assignee FROM tasks "
-        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
-        (status,),
+        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL "
+        "AND (not_before IS NULL OR not_before <= ?)",
+        (status, int(time.time())),
     ).fetchall()
     if not rows:
         return False
@@ -2295,11 +2366,19 @@ def _tick_spawn_budget(
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
+    """Unclaimed rows of one lane in dispatch order.
+
+    ``not_before`` gates defer-on-429 re-queues: a card parked until its provider's
+    rate-limit reset stays invisible to dispatch until the clock passes, instead of
+    respawning a worker that would 429 on its first call. NULL (the overwhelming
+    majority) is dispatchable now, so the predicate is a no-op for every other card.
+    """
     return conn.execute(
         "SELECT id, assignee FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "AND (not_before IS NULL OR not_before <= ?) "
+        "ORDER BY priority DESC, created_at ASC",
+        (int(time.time()),),
     ).fetchall()
 
 
