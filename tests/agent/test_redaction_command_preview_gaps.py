@@ -207,3 +207,85 @@ class TestBareCodeAssignments:
         ]
         for text in keep:
             assert redact_sensitive_text(text, force=True) == text, text
+
+
+class TestGenericShellVarAssignment:
+    """Fixture: system-health finding, kanban t_ca4ece8b (2026-09-11).
+
+    ``vault_leak_scan.py`` found a LIVE API_SERVER_KEY verbatim in two
+    ``androiddev`` worker logs (t_2abf9c9c, t_67d207f0) via a shell-variable
+    assignment in a tool-call command preview:
+
+        AUTH="Bearer <SECRET>"   curl -s -H "$AUTH" http://localhost:18642/...
+        K="<SECRET>"             curl -s -H "Authorization: Bearer ***" ...
+
+    On the second line the INLINE ``Authorization:`` header on the same
+    command was correctly redacted; only the variable assignment carrying
+    the identical value survived. Root cause was two-fold:
+
+      1. ``_ENV_ASSIGN_RE``/``_ENV_ASSIGN_LOWER_RE`` used the same optional
+         quote group for both the quoted and unquoted branches
+         (``(['"]?)(\\S+)\\2``), so a quoted value containing internal
+         whitespace (``"Bearer <secret>"``) was truncated at the first
+         space — the actual secret past ``Bearer `` was never masked.
+      2. A generic short/uninformative name (``K``) carries no secret-ish
+         keyword at all, so the name-based patterns never even attempted a
+         match — closed by the new value-gated ``_GENERIC_QUOTED_VAR_RE``.
+    """
+
+    def test_named_var_with_bearer_prefix_masked(self):
+        out = redact_sensitive_text(f'AUTH="Bearer {BARE_TOKEN}"', force=True)
+        assert BARE_TOKEN not in out
+
+    def test_named_var_single_quoted_masked(self):
+        out = redact_sensitive_text(f"AUTH='Bearer {BARE_TOKEN}'", force=True)
+        assert BARE_TOKEN not in out
+
+    def test_export_prefixed_masked(self):
+        out = redact_sensitive_text(f'export AUTH="Bearer {BARE_TOKEN}"', force=True)
+        assert BARE_TOKEN not in out
+
+    def test_uninformative_short_name_masked(self):
+        # ``K`` carries no secret-ish keyword — only the value-based pass can catch this.
+        out = redact_sensitive_text(f'K="{BARE_TOKEN}"', force=True)
+        assert BARE_TOKEN not in out
+
+    def test_inline_auth_header_regression(self):
+        # Same-line inline header must still redact (pre-existing behavior).
+        out = redact_sensitive_text('curl -H "Authorization: Bearer ***"')
+        assert "«redacted:sk-…»" not in out
+
+    def test_bare_code_assign_regression(self):
+        # The 09-10 gap (token = "<v>") must remain fixed.
+        out = redact_sensitive_text(f'token = "{BARE_TOKEN}"', force=True)
+        assert BARE_TOKEN not in out
+
+    def test_short_human_value_unchanged(self):
+        # All-caps name but a short/weak value must stay readable.
+        for text in ('ENV="prod"', 'MODE="dev"', 'K="ok"'):
+            assert redact_sensitive_text(text, force=True) == text, text
+
+    def test_fstring_name_reference_untouched(self):
+        # A NAME reference (f-string), not a literal value — must not be masked.
+        text = 'auth_header = f"Bearer {token}"'
+        assert redact_sensitive_text(text, force=True) == text
+
+    def test_live_end_to_end_via_command_preview(self):
+        # Exercise the actual writer: redact_tool_args_for_display, the same
+        # path build_tool_preview/the terminal-preview line reads from.
+        cmd = (
+            f'AUTH="Bearer {BARE_TOKEN}"   curl -s -H "$AUTH" '
+            "http://localhost:18642/api/plugins"
+        )
+        args = redact_tool_args_for_display("terminal", {"command": cmd})
+        assert isinstance(args, dict)
+        assert BARE_TOKEN not in args["command"]
+
+    def test_live_end_to_end_short_name_via_command_preview(self):
+        cmd = (
+            f'K="{BARE_TOKEN}"             curl -s -H '
+            '"Authorization: Bearer ***" http://localhost:18642/api/plugins'
+        )
+        args = redact_tool_args_for_display("terminal", {"command": cmd})
+        assert isinstance(args, dict)
+        assert BARE_TOKEN not in args["command"]
