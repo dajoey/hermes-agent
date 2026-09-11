@@ -3885,6 +3885,54 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 return web.json_response({"error": scan_error}, status=400)
         return None
 
+    # Guard against verify/test harnesses (e.g. HermesChat's on-device verify runs) POSTing
+    # throwaway probe jobs into the LIVE cron store (kanban t_6e57e631 / t_d6201376): two
+    # occurrences reached prod, one burned a real LLM call, the other was left scheduled WEEKLY
+    # and enabled — live-drift bait for the next auditor. Matched shapes are specific to harness
+    # naming (a kanban task-id suffix, a "verify-<unix-epoch>" suffix, or an explicit
+    # probe/"delete me" marker) so an intentionally-named ops job like the real recurring
+    # "hermes-auto-update-verify" — which legitimately contains the word "verify" but has none of
+    # those harness-shaped suffixes — is never caught by this.
+    _CRON_PROBE_PATTERNS = (
+        re.compile(r'-t_[0-9a-f]{6,}\b', re.IGNORECASE),   # kanban task-id suffix, e.g. -t_b24e4b45
+        re.compile(r'\bverify-\d{9,11}\b', re.IGNORECASE),  # "<x>-verify-<unix-epoch>" harness naming
+        re.compile(r'\bprobe\b', re.IGNORECASE),
+        re.compile(r'delete\s*me\b', re.IGNORECASE),
+    )
+
+    @staticmethod
+    def _cron_probe_guard(name: str, prompt: str) -> Optional[web.Response]:
+        """Refuse a job whose name/prompt matches a verify/probe naming pattern. Returns a 400
+        response to return as-is, or None to let the create/update proceed."""
+        haystacks = (name or "", prompt or "")
+        for pattern in APIServerAdapter._CRON_PROBE_PATTERNS:
+            if any(pattern.search(h) for h in haystacks):
+                return web.json_response({
+                    "error": (
+                        "Refused: job name/prompt looks like a verify/probe fixture "
+                        f"(matched pattern {pattern.pattern!r}). Point verify/test harnesses at a "
+                        "throwaway HERMES_HOME cron store instead of the live /api/jobs."
+                    ),
+                }, status=400)
+        return None
+
+    async def _cron_probe_guard_from_request(self, request: web.Request) -> Optional[web.Response]:
+        """Peek the cached request body and run the verify/probe naming guard.
+
+        local(security) port (493fd0e6a1) onto upstream's api_server_cron_jobs
+        delegation: upstream's module handlers consume and validate the body
+        themselves, so the guard runs here first; aiohttp caches the payload,
+        making this second read safe. A body the delegated handler will reject
+        anyway (malformed JSON / not an object) is left for it to report.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        return self._cron_probe_guard(str(body.get("name") or ""), str(body.get("prompt") or ""))
+
     def _job_response(self, fn, job_id: str, *, notify: bool, invalid_input=()) -> web.Response:
         from gateway.platforms.api_server_cron_jobs import job_response
         return job_response(self, fn, job_id, notify=notify, invalid_input=invalid_input)
@@ -3925,6 +3973,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             prompt_err = self._validate_cron_prompt(prompt)
             if prompt_err:
                 return prompt_err
+            probe_err = self._cron_probe_guard(name, prompt)
+            if probe_err:
+                return probe_err
             if repeat is not None and (not isinstance(repeat, int) or repeat < 1):
                 return web.json_response({"error": "Repeat must be a positive integer"}, status=400)
             kwargs = {
@@ -3953,6 +4004,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     async def _handle_update_job(self, request: web.Request) -> web.Response:
         """PATCH /api/jobs/{job_id} — update a cron job."""
         from gateway.platforms.api_server_cron_jobs import handle_update_job
+        # local(security) 493fd0e6a1 ported onto the upstream module delegation:
+        # refuse verify/probe-shaped name/prompt before the store is touched.
+        probe_err = await self._cron_probe_guard_from_request(request)
+        if probe_err:
+            return probe_err
         return await handle_update_job(self, request)
 
     async def _handle_delete_job(self, request: web.Request) -> web.Response:
