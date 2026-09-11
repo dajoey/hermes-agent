@@ -229,16 +229,77 @@ _PREFIX_PATTERNS = [
 # ``token=``, ``KEYBOARD=``, ``PASSAGE=``) do not match — those are handled by the config/form/URL paths,
 # and a bare ``password=…`` in a form body must not be swallowed greedily by ``\S+``. See #77484.
 _SECRET_ENV_NAMES = r"(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDENTIAL|AUTH)"
-_ENV_ASSIGN_RE = re.compile(rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2")
+# Value: quoted values may contain internal whitespace (``AUTH="Bearer <tok>"``)
+# and run to the matching close-quote; an unquoted value stops at whitespace.
+# Fixed 2026-09-11 (system-health finding, kanban t_ca4ece8b): the previous
+# ``(['\"]?)(\S+)\2`` shape used the SAME optional-quote group for both the
+# quoted and unquoted cases, so ``\S+`` (no-whitespace) capped the value even
+# when a real quote was present — ``AUTH="Bearer <secret>"`` matched only the
+# literal word ``"Bearer`` as the "value" and the actual secret after the
+# space was never seen by ``_mask_token``, leaking it verbatim into worker
+# logs. The conditional group below (``(?(2)...|...)``) branches: with a
+# quote captured, consume up to 500 chars stopping only at the matching quote
+# or a newline; without one, fall back to the old ``\S+`` behavior.
+_ENV_ASSIGN_RE = re.compile(
+    rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})"
+    r"\s*=\s*(['\"])?"
+    r"((?(2)(?:(?!\2)[^\r\n]){1,500}|\S+))"
+    r"(?(2)\2)"
+)
 # Lowercase env names: only underscore-boundary forms (``openai_key=``) — NOT
 # bare ``password=``/``token=``, which appear in prose, URLs, and form bodies.
 # The lookbehind anchors each attempt to the start of an identifier run; without
 # it re.sub retries the greedy prefix at every byte of a long opaque payload.
-# See #77484.
+# See #77484. Value group fixed the same way and for the same reason as
+# _ENV_ASSIGN_RE above (kanban t_ca4ece8b) — ``auth_token="Bearer <secret>"``
+# hit the identical quote-vs-\S+ bug.
 _ENV_ASSIGN_LOWER_RE = re.compile(
-    r"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\S+)\2",
+    rf"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))"
+    r"\s*=\s*(['\"])?"
+    r"((?(2)(?:(?!\2)[^\r\n]){1,500}|\S+))"
+    r"(?(2)\2)",
     re.IGNORECASE,
 )
+
+# Generic short shell-variable assignment: ``AUTH="Bearer <secret>"``,
+# ``K="<secret>"``. Neither _ENV_ASSIGN_RE/_ENV_ASSIGN_LOWER_RE above nor
+# _BARE_CODE_ASSIGN_RE below can see this shape when the variable NAME
+# carries no secret-ish keyword at all — ``K`` (or ``TMP``, ``X``, ...)
+# gives no signal, and the name-based patterns require one. System-health
+# finding (kanban t_ca4ece8b, 2026-09-11): both shapes leaked LIVE
+# API_SERVER_KEY values verbatim into worker logs via a shell-variable
+# assignment in a tool-call command preview, adjacent to an inline
+# ``Authorization: Bearer ***`` header on the same line that WAS correctly
+# redacted — only the variable carrying the same value survived.
+#
+# The name-based approach cannot cover an uninformative name like ``K``, so
+# this pass leans on the VALUE instead (the same signal vault_leak_scan.py
+# uses to find these leaks): a short (<=20 char) ALL-CAPS shell-var name,
+# an optional ``Bearer ``/``Basic `` scheme word inside the quotes, then an
+# opaque, whitespace-free token run to the closing quote.
+#
+# Deliberately narrow to avoid mangling ordinary quoted assignments:
+#   1. All-caps name only (``[A-Z][A-Z0-9_]{0,19}``) — "an all-caps key is
+#      almost never prose", same rationale as _ENV_ASSIGN_RE (#77484);
+#   2. the captured token itself is whitespace- and quote-free, so a quoted
+#      PHRASE (``NAME="John Smith"``, ``DESC="Bay Area Program"``) can never
+#      match — only a single opaque run, exactly the credential shape;
+#   3. still gated by _looks_like_opaque_credential() at render time, so
+#      short/weak/human values (``ENV="prod"``, ``MODE="dev"``) stay
+#      readable regardless of the all-caps name.
+_GENERIC_QUOTED_VAR_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]{0,19})\s*=\s*(['\"])((?:Bearer |Basic )?)([^\s'\"]{1,500})\2"
+)
+_GENERIC_QUOTED_VAR_HINT_RE = re.compile(r"[A-Z][A-Z0-9_]{0,19}\s*=\s*['\"]")
+
+
+def _redact_generic_quoted_var(m):
+    """Mask an opaque generic shell-var assignment (see _GENERIC_QUOTED_VAR_RE)."""
+    key, quote, prefix, value = m.group(1), m.group(2), m.group(3), m.group(4)
+    if not _looks_like_opaque_credential(value):
+        return m.group(0)
+    return f"{key}={quote}{prefix}{_mask_token(value)}{quote}"
+
 
 # Bare source-code assignment: ``token = "<opaque>"`` / ``api_key = '<opaque>'``.
 # The lowercase ENV pass (_ENV_ASSIGN_LOWER_RE) deliberately skips a bare
@@ -1039,6 +1100,12 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         # are exempted like the other assignment passes.
         if _BARE_CODE_ASSIGN_HINT_RE.search(text):
             text = _sub_outside_urls(_BARE_CODE_ASSIGN_RE, _redact_bare_code_assign, text)
+        # Generic short shell-var assignment (``K="<secret>"``, ``AUTH="Bearer
+        # <secret>"``): the only pass with no keyword requirement on the name,
+        # so it is gated on the VALUE via _redact_generic_quoted_var's opacity
+        # check. URL spans are exempted like the other assignment passes.
+        if _GENERIC_QUOTED_VAR_HINT_RE.search(text):
+            text = _sub_outside_urls(_GENERIC_QUOTED_VAR_RE, _redact_generic_quoted_var, text)
 
     if ":" in text and '"' in text:
         text = _JSON_FIELD_RE.sub(
