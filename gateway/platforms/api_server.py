@@ -198,6 +198,15 @@ MAX_NORMALIZED_TEXT_LENGTH = 65_536  # 64 KB cap for normalized content parts
 MAX_CONTENT_LIST_SIZE = 1_000  # Max items when content is an array
 RESPONSES_AUTO_TRUNCATION_HISTORY_LIMIT = 100
 
+# Realtime voice mode (/api/voice/session): one utterance's raw audio is
+# buffered in memory between "turn_start" and "turn_end" control frames
+# before being handed to STT as a single file — 15 MB comfortably covers
+# several minutes of compressed (webm/opus) mobile-mic audio, well above
+# any reasonable single utterance, without letting a runaway/malicious
+# stream grow unbounded.
+VOICE_SESSION_MAX_UTTERANCE_BYTES = 15 * 1024 * 1024
+_VOICE_SESSION_WS_PROTOCOL = "hermes-voice-v1"
+
 
 class ThreadSafeAsyncQueue(asyncio.Queue):
     """``asyncio.Queue`` a non-loop thread (run_conversation's executor) can push into via
@@ -1757,6 +1766,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("GET", "/v1/models", self._handle_models),
             ("GET", "/api/model/options", self._handle_model_options),
             ("GET", "/v1/capabilities", self._handle_capabilities),
+            # Realtime voice mode (row 55 of the v8 feature union): a duplex
+            # WebSocket over an EXISTING server session. Client streams raw
+            # audio chunks + a turn_end control frame; server transcribes,
+            # runs one normal agent turn on that session, and streams back
+            # the reply as text plus (when a server TTS provider is
+            # configured) one synthesized audio frame. Same Bearer-auth
+            # boundary as every other route -- no new listener, no new port.
+            ("GET", "/api/voice/session", self._handle_voice_session),
             ("GET", "/v1/skills", self._handle_skills),
             ("GET", "/v1/toolsets", self._handle_toolsets),
             ("GET", "/api/sessions", self._handle_list_sessions),
@@ -2558,6 +2575,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "responses_api": True, "responses_streaming": True, "run_submission": True,
             "runs_idempotency": _api_runs._idempotency_capabilities(self, store_type=RunIdempotencyStore),
             **_STATIC_FEATURE_FLAGS,
+            # Local realtime voice backend: overrides the static realtime_voice flag
+            # above when the voice session route is enabled in config.
+            "realtime_voice": self._voice_realtime_enabled(),
             "run_unknown_resolution": getattr(runner, "session_authority", None) is not None,
             "cors": bool(self._cors_origins)}
         return web.json_response({
@@ -2574,8 +2594,368 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "endpoints": {
                 name: {"method": entry[0], "path": entry[1]}
                 for name, entry in _CAPABILITY_ENDPOINTS
-                if len(entry) < 3 or features[entry[2]]},
+                if len(entry) < 3 or features[entry[2]]} | {
+                # Extra metadata doesn't fit the (method, path) table shape.
+                "voice_session": {
+                    "method": "GET",
+                    "path": "/api/voice/session",
+                    "protocol": "websocket",
+                },
+            },
         })
+
+    def _voice_realtime_enabled(self) -> bool:
+        """Feature flag; False unless explicitly enabled.
+
+        Reads ``voice.realtime_enabled`` from the global config (defaults
+        to False, mirroring ``_browser_control_enabled``'s explicit-opt-in
+        posture for a capability that streams live microphone audio through
+        the gateway). Tests monkeypatch this method directly.
+        """
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            voice_cfg = (load_config_readonly() or {}).get("voice")
+            if not isinstance(voice_cfg, dict):
+                return False
+            return voice_cfg.get("realtime_enabled", False) is True
+        except Exception:
+            return False
+
+    async def _handle_voice_session(self, request: "web.Request") -> "web.WebSocketResponse":
+        """GET /api/voice/session — realtime duplex voice mode.
+
+        Backs HermesChat v8 row 55 (BE6, t_c6801e90). One WebSocket carries
+        an entire voice conversation over an EXISTING server session
+        (``?session_id=`` — same session a client would otherwise drive via
+        ``/api/sessions/{id}/chat``): client streams raw microphone bytes
+        between ``turn_start``/``turn_end`` control frames, the server
+        transcribes the buffered utterance, runs exactly one normal agent
+        turn on that session (same code path ``_handle_session_chat``
+        uses), and streams the reply back as text plus — when a server-side
+        TTS provider is configured and reachable — one synthesized audio
+        clip. This is genuinely new capability, not a wrapper on the
+        composer's existing mic-dictation flow (row 25): that endpoint
+        (``POST /api/audio/transcribe`` on the web dashboard) transcribes
+        one clip before the caller sends a normal turn; this route owns
+        the whole turn lifecycle over one persistent connection.
+
+        Auth: the same Bearer ``API_SERVER_KEY`` every other route uses,
+        checked at upgrade time via the ``Authorization`` header (not a
+        query string or minted ticket — this route needs no separate
+        principal/scope model the way the browser-control broker does; a
+        caller who can already open any other authenticated route can
+        already drive this agent, including its terminal).  Gated on
+        ``voice.realtime_enabled`` (default False) so a Hermes install
+        that has never turned on voice mode advertises nothing new.
+
+        Wire protocol (JSON text control frames + raw BINARY audio):
+          client -> {"type": "turn_start"}
+                    <one or more BINARY frames: raw mic audio, opus/webm or
+                     wav — whatever the client's recorder emits; forwarded
+                     to the same STT dispatcher every other voice surface
+                     uses, which sniffs/transcodes by extension>
+                    {"type": "turn_end"}            -- run the turn now
+                    {"type": "stop"}                 -- end the session
+          server -> {"type": "ready", "session_id": ..., "tts": "server"|"none"}
+                    {"type": "transcript", "text": "..."}
+                    {"type": "response_text", "text": "..."}
+                    {"type": "response_audio_start", "format": "mp3"}
+                    <BINARY: one complete audio clip>
+                    {"type": "response_audio_end"}
+                    {"type": "turn_done"}
+                    {"type": "error", "message": "...", "code": "..."}
+
+        TTS backend note (required by the card's acceptance criteria): this
+        gateway's configured TTS provider (``tts.provider`` in
+        config.yaml) is reused as-is via ``tools.tts_tool.text_to_speech_tool``
+        -- there is no bespoke voice-mode TTS path. When that call fails or
+        no provider is usable, the server degrades to text-only
+        (``{"type": "tts_unavailable"}``) rather than failing the turn, so
+        the client can fall back to on-device TTS per the card's option
+        (b). STT likewise reuses the existing ``stt.provider`` chain
+        (``tools.voice_mode.transcribe_recording``) -- on THIS install that
+        resolves to the ``openai``-wire built-in pointed at Venice's
+        Whisper-compatible endpoint (see ``stt.openai.base_url`` in
+        config.yaml), not the WhisperX container on :9000. Nothing here
+        talks to WhisperX or Kokoro directly, so this route does not
+        compete with WhisperX/Tdarr for the shared GPU (linuxops lane
+        doctrine) -- whichever STT/TTS provider is configured runs on its
+        own host/process, exactly like every other voice surface already
+        shipping in this codebase.
+        """
+        if not self._voice_realtime_enabled():
+            raise web.HTTPNotFound()
+        if not self._api_key:
+            raise web.HTTPForbidden()
+        auth_err = self._check_auth(request)
+        if auth_err:
+            raise web.HTTPUnauthorized()
+
+        session_id = (request.query.get("session_id") or "").strip()
+        if not session_id:
+            raise web.HTTPBadRequest(reason="session_id query parameter is required")
+        session, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            raise web.HTTPNotFound(reason=f"Session not found: {session_id}")
+
+        profile = _api_request_profile.get() or "default"
+
+        ws = web.WebSocketResponse(heartbeat=30.0)
+        await ws.prepare(request)
+
+        tts_available = self._voice_session_tts_available(profile)
+        await ws.send_json({
+            "type": "ready",
+            "session_id": session_id,
+            "tts": "server" if tts_available else "none",
+        })
+
+        audio_buf = bytearray()
+        turn_open = False
+        try:
+            async for msg in ws:
+                if msg.type == web.WSMsgType.BINARY:
+                    if not turn_open:
+                        # Audio arriving outside a declared turn is a client
+                        # protocol bug, not a server error -- ignore rather
+                        # than silently accumulating into the next turn.
+                        continue
+                    if len(audio_buf) + len(msg.data) > VOICE_SESSION_MAX_UTTERANCE_BYTES:
+                        await ws.send_json({
+                            "type": "error",
+                            "code": "utterance_too_large",
+                            "message": "Utterance exceeded the maximum buffered size; send turn_end sooner.",
+                        })
+                        audio_buf.clear()
+                        turn_open = False
+                        continue
+                    audio_buf.extend(msg.data)
+                elif msg.type == web.WSMsgType.TEXT:
+                    try:
+                        frame = msg.json()
+                    except Exception:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    frame_type = frame.get("type")
+                    if frame_type == "turn_start":
+                        audio_buf = bytearray()
+                        turn_open = True
+                    elif frame_type == "stop":
+                        break
+                    elif frame_type == "turn_end":
+                        turn_open = False
+                        await self._run_voice_turn(
+                            ws,
+                            profile=profile,
+                            session_id=session_id,
+                            audio_bytes=bytes(audio_buf),
+                            tts_available=tts_available,
+                        )
+                        audio_buf = bytearray()
+                elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+                    break
+        finally:
+            if not ws.closed:
+                await ws.close()
+        return ws
+
+    def _voice_session_tts_available(self, profile: str) -> bool:
+        """Best-effort, cheap check of whether server-side TTS can run.
+
+        Not a network probe -- just "is a built-in provider configured with
+        the credentials/binary it needs", the same shape
+        ``tools.voice_client_config`` already uses to decide relay-vs-direct.
+        A wrong optimistic answer here only costs one failed synthesis
+        attempt (handled -> ``tts_unavailable``), never a hung turn.
+        """
+        try:
+            with self._profile_scope(profile if profile != "default" else None):
+                from tools.tts_tool import BUILTIN_TTS_PROVIDERS, _get_provider, _load_tts_config
+
+                cfg = _load_tts_config()
+                return _get_provider(cfg) in BUILTIN_TTS_PROVIDERS
+        except Exception:
+            return False
+
+    async def _run_voice_turn(
+        self,
+        ws: "web.WebSocketResponse",
+        *,
+        profile: str,
+        session_id: str,
+        audio_bytes: bytes,
+        tts_available: bool,
+    ) -> None:
+        """Transcribe, run one agent turn, and stream the reply back.
+
+        Mirrors ``_handle_session_chat``'s runtime-selection precedence but
+        trimmed to the realtime-voice path's needs (no browser model-lock
+        contract over this transport yet -- BU7 talks to whatever the
+        session's already-persisted model is, same as any other client of
+        this session).
+        """
+        turn_started_at = time.monotonic()
+        if not audio_bytes:
+            await ws.send_json({
+                "type": "error",
+                "code": "empty_utterance",
+                "message": "No audio received for this turn.",
+            })
+            await ws.send_json({"type": "turn_done"})
+            return
+
+        transcript, stt_error = await self._transcribe_voice_utterance(profile, audio_bytes)
+        if stt_error:
+            await ws.send_json({"type": "error", "code": "stt_failed", "message": stt_error})
+            await ws.send_json({"type": "turn_done"})
+            return
+        if not transcript:
+            # Silence / no_speech -- same treatment as every other voice
+            # surface: not an error, just nothing to say this turn.
+            await ws.send_json({"type": "transcript", "text": ""})
+            await ws.send_json({"type": "turn_done"})
+            return
+
+        await ws.send_json({"type": "transcript", "text": transcript})
+
+        session, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            await ws.send_json({
+                "type": "error",
+                "code": "session_gone",
+                "message": f"Session not found: {session_id}",
+            })
+            await ws.send_json({"type": "turn_done"})
+            return
+
+        stored_model = self._stored_session_model(session)
+        route = self._resolve_route(stored_model)
+        session_model = stored_model if (stored_model and route is None) else None
+        history = await self._conversation_history_for_session(session_id)
+        try:
+            result, usage = await self._run_agent(
+                user_message=transcript,
+                conversation_history=history,
+                session_id=session_id,
+                route=route,
+                session_model=session_model,
+            )
+        except Exception as exc:
+            logger.exception("realtime voice turn failed for session %s", session_id)
+            await ws.send_json({
+                "type": "error",
+                "code": "agent_turn_failed",
+                "message": f"Agent turn failed: {exc}",
+            })
+            await ws.send_json({"type": "turn_done"})
+            return
+
+        final_response = _resolve_media_to_data_urls(
+            result.get("final_response", "") if isinstance(result, dict) else ""
+        )
+        await ws.send_json({"type": "response_text", "text": final_response})
+
+        if tts_available and final_response.strip():
+            audio_clip = await self._synthesize_voice_reply(profile, final_response)
+            if audio_clip:
+                mime_type, clip_bytes = audio_clip
+                await ws.send_json({"type": "response_audio_start", "format": mime_type})
+                await ws.send_bytes(clip_bytes)
+                await ws.send_json({"type": "response_audio_end"})
+            else:
+                await ws.send_json({"type": "tts_unavailable"})
+        else:
+            await ws.send_json({"type": "tts_unavailable"})
+
+        await ws.send_json({
+            "type": "turn_done",
+            "latency_ms": int((time.monotonic() - turn_started_at) * 1000),
+        })
+
+    async def _transcribe_voice_utterance(
+        self, profile: str, audio_bytes: bytes
+    ) -> tuple[str, Optional[str]]:
+        """Write the buffered utterance to a temp file and run STT on it.
+
+        Returns ``(transcript, error)`` -- error is None (and transcript may
+        legitimately be "") on success, including on detected silence.
+        """
+        import tempfile
+
+        def _transcribe_scoped() -> Dict[str, Any]:
+            from tools.voice_mode import transcribe_recording
+
+            fd, path = tempfile.mkstemp(prefix="hermes-voice-session-", suffix=".webm")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(audio_bytes)
+                with self._profile_scope(profile if profile != "default" else None):
+                    return transcribe_recording(path)
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+        try:
+            result = await asyncio.to_thread(_transcribe_scoped)
+        except Exception as exc:
+            logger.exception("realtime voice STT dispatch failed")
+            return "", f"Transcription failed: {exc}"
+        if not result.get("success"):
+            return "", result.get("error") or "Transcription failed"
+        return str(result.get("transcript") or "").strip(), None
+
+    async def _synthesize_voice_reply(
+        self, profile: str, text: str
+    ) -> Optional[tuple[str, bytes]]:
+        """Synthesize *text* with the configured TTS provider.
+
+        Returns ``(mime_type, audio_bytes)`` on success, ``None`` on any
+        failure -- callers degrade to ``tts_unavailable`` rather than
+        failing the turn, per the card's documented client-side-TTS
+        fallback option.
+        """
+        def _speak_scoped() -> Optional[str]:
+            from tools.tts_tool import text_to_speech_tool
+
+            with self._profile_scope(profile if profile != "default" else None):
+                return text_to_speech_tool(text)
+
+        try:
+            result_json = await asyncio.to_thread(_speak_scoped)
+            result = json.loads(result_json) if isinstance(result_json, str) else result_json
+        except Exception:
+            logger.exception("realtime voice TTS dispatch failed")
+            return None
+        if not isinstance(result, dict) or not result.get("success"):
+            return None
+        file_path = result.get("file_path")
+        if not file_path or not os.path.isfile(file_path):
+            return None
+        ext = os.path.splitext(file_path)[1].lower()
+        mime_type = {
+            ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".opus": "audio/ogg",
+            ".wav": "audio/wav", ".flac": "audio/flac",
+        }.get(ext, "audio/mpeg")
+
+        def _read_and_unlink() -> bytes:
+            try:
+                with open(file_path, "rb") as fh:
+                    return fh.read()
+            finally:
+                try:
+                    os.unlink(file_path)
+                except OSError:
+                    pass
+
+        try:
+            audio_bytes = await asyncio.to_thread(_read_and_unlink)
+        except OSError:
+            return None
+        return mime_type, audio_bytes
 
     @_require_auth
     async def _handle_skills(self, request: web.Request) -> web.Response:
