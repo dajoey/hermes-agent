@@ -557,3 +557,97 @@ class TestCronPromptScanParity:
                 assert "Blocked" in data["error"] or "threat" in data["error"].lower()
                 mock_create.assert_not_called()
 
+
+# ---------------------------------------------------------------------------
+# Verify/probe job guard (kanban t_6e57e631 / t_d6201376): a verify/test harness
+# (e.g. HermesChat's on-device verify runs) must never be able to plant a throwaway
+# job into the LIVE cron store via POST/PATCH /api/jobs. Two real occurrences reached
+# prod: one burned a real LLM call, the other was left scheduled WEEKLY and enabled.
+# ---------------------------------------------------------------------------
+
+class TestCronProbeGuard:
+    PROBE_NAMES = [
+        "bu14-bridge-verify-1789120217",   # "<x>-verify-<unix-epoch>" harness naming
+        "hc-fc-d-t_b24e4b45",              # kanban task-id suffix
+        "some-job-probe",                  # explicit "probe" marker
+    ]
+    PROBE_PROMPTS = [
+        "FC-D verify probe - delete me",
+        "delete me after this run",
+    ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("probe_name", PROBE_NAMES)
+    async def test_create_job_refuses_probe_shaped_name(self, adapter, probe_name):
+        """POST /api/jobs with a probe-shaped name is refused (400) and never reaches
+        create_job — so it never persists to jobs.json or gets scheduled."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ):
+                resp = await cli.post("/api/jobs", json={
+                    "name": probe_name,
+                    "schedule": "every monday 9am",
+                    "prompt": "do something",
+                })
+                assert resp.status == 400
+                data = await resp.json()
+                assert "probe" in data["error"].lower() or "verify" in data["error"].lower()
+                mock_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("probe_prompt", PROBE_PROMPTS)
+    async def test_create_job_refuses_probe_shaped_prompt(self, adapter, probe_prompt):
+        """POST /api/jobs with a probe-shaped prompt (e.g. 'delete me') is refused even
+        when the name itself looks innocuous."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "weekly-report",
+                    "schedule": "every monday 9am",
+                    "prompt": probe_prompt,
+                })
+                assert resp.status == 400
+                mock_create.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_job_refuses_probe_shaped_rename(self, adapter):
+        """PATCH /api/jobs/{id} renaming a job to a probe-shaped name is refused before
+        reaching update_job — a rename cannot smuggle a probe past the create-time guard."""
+        app = _create_app(adapter)
+        mock_update = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_update", mock_update
+            ):
+                resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json={
+                    "name": "hc-fc-d-t_deadbeef",
+                })
+                assert resp.status == 400
+                mock_update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_job_allows_legitimate_ops_job_named_verify(self, adapter):
+        """A real recurring ops job whose name legitimately contains 'verify' (no
+        harness-shaped suffix, e.g. the live 'hermes-auto-update-verify' job) is NOT
+        caught by the guard — only harness-shaped patterns are refused."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "hermes-auto-update-verify",
+                    "schedule": "20 2 * * 0",
+                    "prompt": "verify the auto-update applied cleanly",
+                })
+                assert resp.status == 200
+                mock_create.assert_called_once()
+

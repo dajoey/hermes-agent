@@ -3907,6 +3907,37 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 return web.json_response({"error": scan_error}, status=400)
         return None
 
+    # Guard against verify/test harnesses (e.g. HermesChat's on-device verify runs) POSTing
+    # throwaway probe jobs into the LIVE cron store (kanban t_6e57e631 / t_d6201376): two
+    # occurrences reached prod, one burned a real LLM call, the other was left scheduled WEEKLY
+    # and enabled — live-drift bait for the next auditor. Matched shapes are specific to harness
+    # naming (a kanban task-id suffix, a "verify-<unix-epoch>" suffix, or an explicit
+    # probe/"delete me" marker) so an intentionally-named ops job like the real recurring
+    # "hermes-auto-update-verify" — which legitimately contains the word "verify" but has none of
+    # those harness-shaped suffixes — is never caught by this.
+    _CRON_PROBE_PATTERNS = (
+        re.compile(r'-t_[0-9a-f]{6,}\b', re.IGNORECASE),   # kanban task-id suffix, e.g. -t_b24e4b45
+        re.compile(r'\bverify-\d{9,11}\b', re.IGNORECASE),  # "<x>-verify-<unix-epoch>" harness naming
+        re.compile(r'\bprobe\b', re.IGNORECASE),
+        re.compile(r'delete\s*me\b', re.IGNORECASE),
+    )
+
+    @staticmethod
+    def _cron_probe_guard(name: str, prompt: str) -> Optional[web.Response]:
+        """Refuse a job whose name/prompt matches a verify/probe naming pattern. Returns a 400
+        response to return as-is, or None to let the create/update proceed."""
+        haystacks = (name or "", prompt or "")
+        for pattern in APIServerAdapter._CRON_PROBE_PATTERNS:
+            if any(pattern.search(h) for h in haystacks):
+                return web.json_response({
+                    "error": (
+                        "Refused: job name/prompt looks like a verify/probe fixture "
+                        f"(matched pattern {pattern.pattern!r}). Point verify/test harnesses at a "
+                        "throwaway HERMES_HOME cron store instead of the live /api/jobs."
+                    ),
+                }, status=400)
+        return None
+
     def _job_response(self, fn, job_id: str, *, notify: bool) -> web.Response:
         """Run ``fn(job_id)``: 404 when falsy, else ``{"job": ...}``; exceptions -> 500."""
         try:
@@ -3955,6 +3986,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             prompt_err = self._validate_cron_prompt(prompt)
             if prompt_err:
                 return prompt_err
+            probe_err = self._cron_probe_guard(name, prompt)
+            if probe_err:
+                return probe_err
             if repeat is not None and (not isinstance(repeat, int) or repeat < 1):
                 return web.json_response({"error": "Repeat must be a positive integer"}, status=400)
             kwargs = {
@@ -3997,6 +4031,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 prompt_err = self._validate_cron_prompt(sanitized["prompt"])
                 if prompt_err:
                     return prompt_err
+            if "name" in sanitized or "prompt" in sanitized:
+                probe_err = self._cron_probe_guard(
+                    sanitized.get("name", ""), sanitized.get("prompt", ""))
+                if probe_err:
+                    return probe_err
         except Exception as e:
             return self._cron_error_response(e)
         return self._job_response(lambda jid: _cron_update(jid, sanitized), job_id, notify=True)
