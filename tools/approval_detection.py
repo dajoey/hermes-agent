@@ -12,6 +12,8 @@ import shlex
 import tempfile
 import unicodedata
 
+from tools.shell_heredoc import strip_inert_heredoc_bodies
+
 logger = logging.getLogger("tools.approval")
 
 # Sensitive write targets, matched via ~ / $HOME / $HERMES_HOME spellings. The resolved absolute
@@ -66,6 +68,65 @@ _COMMAND_TAIL = r'(?:\s*(?:&&|\|\||;).*)?$'
 # shell word boundary (_COMMAND_TAIL let `echo x > .env extra` / `echo x > .env # note` slip past).
 # `#` is deliberately NOT a boundary: a glued `#` is part of the filename (`.env#backup`).
 _WRITE_TARGET_BOUNDARY = r'(?=[\s;&|<>"\']|$)'
+
+# Protected agent-instruction files (SOUL.md / AGENTS.md / CLAUDE.md / .cursorrules /
+# HERMES_OPERATIONS.md). The file-tool guard (file_tools_write_guards.py) covers write_file/patch;
+# this closes the terminal-tool bypass vector (tee, >, cp/mv/install, sed -i, python open(...) via
+# heredoc/-c). Basenames match in ANY directory, including ~/.hermes and profiles/*/ — the
+# 2026-09-11 incident wrote ~/.hermes/SOUL.md via a python heredoc, which the file-tool guard
+# deliberately does NOT cover (it excludes the Hermes home).
+_PROTECTED_INSTRUCTION_BASENAME = (
+    r'(?:soul\.md|agents\.md|claude\.md|\.cursorrules|hermes_operations\.md)'
+)
+# A protected instruction file as a path token: optional home/hermes-home prefix, optional
+# profiles/<name>/ component, then any directory components, then the protected basename.
+_PROTECTED_INSTRUCTION_PATH = (
+    r'(?:(?:~|(?:\$home|\$\{home\})|(?:\$hermes_home|\$\{hermes_home\}))'
+    r'(?:/\.hermes)?(?:/profiles/[^/\s"\'`<>|;&]+)?/)?'
+    r'(?:[^\s"\'`<>|;&]*/)*'
+    + _PROTECTED_INSTRUCTION_BASENAME + r'\b'
+)
+# A protected file as a WRITE target. Write indicators: redirection (`>`/`>>`), tee,
+# truncate, cp/mv/install/rsync destination (last argument), sed -i target, a python `open(...)`
+# literal (covers heredoc and -c bodies — the 2026-09-11 vector), curl `-o`/`--output`, wget
+# `-O`/`--output-document`, and git checkout/restore of a tracked file. `open(...)` is matched
+# regardless of mode: over-broad is the safe direction for a security guard (a read of SOUL.md
+# via `open()` is a rare false positive; a missed `open('SOUL.md','w')` is a persistence hole).
+# KNOWN RESIDUAL GAP (accepted, not a regex problem): the write-primitive surface is unbounded,
+# so stdlib siblings of `open()` — shutil.copy / os.replace / os.rename / pathlib
+# Path(...).write_text/.write_bytes and node fs.writeFileSync — are NOT matched by this regex.
+# They are caught only indirectly, if at all, by the yolo-BYPASSABLE generic "-c/-e is dangerous"
+# floor. A prompt-injected agent that reaches for these instead of `open()` is not stopped by
+# THIS guard. Documented here deliberately rather than "fixed" with more patterns, because each
+# added pattern widens the the false-positive surface (see detect_protected_instruction_write).
+def _write_target_re(target_path: str) -> re.Pattern:
+    """Compile a regex matching a shell write to ``target_path`` via any covered write
+    indicator. ``target_path`` is a path-token regex (already ``\\b``-terminated)."""
+    return re.compile(
+        rf'(?:'
+        rf'>>?\s*["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'                            # redirection
+        rf'|\btee(?:\s+--?[a-zA-Z]+)*\s+["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'     # tee
+        rf'|\btruncate\b[^\n;&|]*?\s["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'        # truncate -s 0 (last arg)
+        rf'|\b(?:cp|mv|install|rsync)\b[^\n]*?\s["\']?{target_path}["\']?{_COMMAND_TAIL}'  # cp/mv/install/rsync dest
+        rf'|\bsed\s+-i[^\n]*?\s["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'             # sed -i target
+        rf'|\bopen\s*\(\s*["\']{target_path}{_WRITE_TARGET_BOUNDARY}'                   # python open(...)
+        rf'|\bcurl\b[^\n]*?\s(?:-o|--output)(?:\s+|=)["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'  # curl -o/--output
+        rf'|\bwget\b[^\n]*?\s(?:-O|--output-document)(?:\s+|=)["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'  # wget -O/--output-document
+        rf'|\bgit\s+(?:checkout|restore)\b[^\n;&|]*?\s["\']?{target_path}{_WRITE_TARGET_BOUNDARY}'  # git checkout/restore
+        rf')',
+        re.IGNORECASE,
+    )
+
+
+_PROTECTED_INSTRUCTION_WRITE_RE = _write_target_re(_PROTECTED_INSTRUCTION_PATH)
+# ~/.hermes/config.yaml IS the security policy (approvals.mode, yolo, allowlist): a
+# prompt-injected agent editing it via the terminal could disable exec approval mid-session.
+# The file-tool guard already hard-denies it; this closes the terminal bypass below yolo,
+# matching the task's stated protected set (SOUL.md, config.yaml, HERMES_OPERATIONS.md,
+# profiles/*/SOUL.md). Path-anchored to the Hermes home (unlike the instruction basenames,
+# which match anywhere) so project-level config.yaml files stay writable.
+_PROTECTED_CONFIG_WRITE_RE = _write_target_re(_HERMES_CONFIG_PATH)
+
 
 # ---- Hardline (unconditional) blocklist ---------------------------------------------------
 # Commands that NEVER run via the agent, regardless of --yolo, approvals.mode=off, or cron approve
@@ -1020,6 +1081,19 @@ def _execution_flag_findings(command: str):
                         yield (f"arbitrary program execution via {executable_name} {finding[0]}", finding[1])
 
 
+def _contains_code_carrier(command: str) -> bool:
+    """Return whether *command* hands a quoted argument or heredoc body to a program that
+    EXECUTES it — a shell (``sh -c``/``bash -c``/``eval``/``source``/``.``) or an interpreter
+    invoked with ``-c``/``-e``/``-r``/``-command`` or a heredoc (``python3 - <<EOF``). For such a
+    command, quoted text is code, not prose, so the protected-file write guard must scan it raw
+    rather than quote-masking it away — the same escape hatch the hardline floor uses for shell
+    carriers (``_contains_shell_carrier``). A read-tool exec flag (``rg --pre``, ``man --pager``)
+    also executes its argument, so ``_execution_flag_findings`` covers it for free."""
+    if _contains_shell_carrier(command):
+        return True
+    return next(_execution_flag_findings(command), None) is not None
+
+
 def _skip_shell_whitespace(command: str, pos: int) -> int:
     while pos < len(command) and command[pos].isspace():
         pos += 1
@@ -1543,6 +1617,50 @@ def _is_shell_token_spliced_gateway_lifecycle(command: str) -> bool:
     except Exception:
         return False
     return contains_gateway_lifecycle_command(command)
+
+
+def detect_protected_instruction_write(command: str) -> tuple:
+    """Detect a terminal command that writes to a protected agent-instruction file
+    (SOUL.md / AGENTS.md / CLAUDE.md / .cursorrules / HERMES_OPERATIONS.md) or the Hermes
+    config file (~/.hermes/config.yaml).
+
+    Returns ``(is_write, description)``. Best-effort command scan — the file-tool guard
+    (file_tools_write_guards.py) is the primary control; this closes the terminal-tool
+    bypass vector (tee, truncate, redirection, cp/mv/install/rsync, sed -i, python open(...) via
+    heredoc/-c, curl -o, wget -O, git checkout/restore).
+
+    KNOWN LIMITATION — code-carrier payloads are scanned RAW with no inner masking: for any
+    ``python -c`` / ``node -e`` / interpreter-heredoc (a "code carrier", see
+    ``_contains_code_carrier``), the ENTIRE payload is scanned for a write-shaped substring
+    co-occurring with a protected filename, and its own string literals / comments are NOT
+    distinguished from executable code. So a script whose DATA merely mentions a write vector
+    + protected filename (test vectors, docs, audit scripts) is hard-blocked with no override
+    (not even under yolo). This is the same false-positive class the quote-masker fixes at the
+    OUTER command level, reopened one layer down inside interpreter payloads — and it is not
+    generally solvable by regex (telling real code from an embedded string literal in an
+    arbitrary interpreter's payload is a parser problem). Accepted as over-broad-is-safe;
+    documented so a blocked worker knows why and can route the script through write_file /
+    a non-interpreter path instead of the terminal."""
+    if _command_parser_limit_exceeded(command):
+        return (False, None)
+    for variant in _command_detection_variants(command):
+        if not variant:
+            continue
+        # Quoted prose (echo "..." / git commit -m "...") and inert heredoc bodies are DATA,
+        # not writes: `echo "the guard blocks git restore SOUL.md" >> CHANGELOG.md` must not be
+        # flagged as a write to SOUL.md. But a program that EXECUTES its quoted/heredoc payload
+        # (python -c, sh -c, python <<EOF, eval) must still scan raw — quote-masking it away would
+        # reopen the exact bypass this guard closes. Mirror the hardline floor's shell-carrier
+        # escape hatch, extended to interpreter exec flags and heredocs.
+        if _contains_code_carrier(variant):
+            match_text = variant
+        else:
+            match_text = _mask_quoted_prose(strip_inert_heredoc_bodies(variant))
+        if _PROTECTED_INSTRUCTION_WRITE_RE.search(match_text):
+            return (True, "write to protected agent-instruction file")
+        if _PROTECTED_CONFIG_WRITE_RE.search(match_text):
+            return (True, "write to protected Hermes config file")
+    return (False, None)
 
 
 def detect_dangerous_command(command: str) -> tuple:

@@ -1092,6 +1092,31 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
     return _user_deny_block(command)
 
 
+def _protected_instruction_headless_block(command: str, approval_callback=None) -> dict | None:
+    """Hard-block a terminal write to a protected agent-instruction file when there is no human
+    channel (headless worker / cron / -q). Below yolo: a prompt-injected agent must not persist
+    instructions via the terminal tool. Interactive/gateway sessions fall through to the normal
+    approval flow (a human is present to approve or deny)."""
+    from tools.approval_detection import detect_protected_instruction_write
+    is_write, description = detect_protected_instruction_write(command)
+    if not is_write:
+        return None
+    approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    if is_cli or is_gateway or is_ask:
+        return None  # human present: normal approval flow handles it
+    logger.warning("Protected instruction file write blocked (headless): %s", command[:200])
+    return _blocked(
+        "BLOCKED: write to a protected agent-instruction file (SOUL.md / AGENTS.md / "
+        "CLAUDE.md / .cursorrules / HERMES_OPERATIONS.md) or the Hermes config file "
+        "(~/.hermes/config.yaml). These files steer future agent behavior and there is no "
+        "human channel in this session to approve the write. Do NOT retry via another path "
+        "(write_file, execute_code, terminal). To apply a mandated edit, file a reviewer "
+        "card (kanban_create) or escalate to a human.",
+        pattern_key="protected_instruction_file",
+        description=description,
+    )
+
+
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
                             has_host_access: bool = False) -> dict:
@@ -1165,6 +1190,13 @@ def check_all_command_guards(command: str, env_type: str,
     prepared = consume_prepared_guard(command, env_type, has_host_access)
     if prepared is not None:
         return prepared
+    # Protected agent-instruction files (SOUL.md etc.): fail closed without a human channel,
+    # below yolo. Mirrors the file-tool guard (file_tools_write_guards.py); the terminal tool is
+    # the bypass vector that guard does not cover (a headless worker wrote ~/.hermes/SOUL.md via
+    # a python heredoc on 2026-09-11).
+    protected_block = _protected_instruction_headless_block(command, approval_callback)
+    if protected_block is not None:
+        return protected_block
 
     approval_mode = approval_context._get_approval_mode()
     if _yolo_active() or approval_mode == "off":
