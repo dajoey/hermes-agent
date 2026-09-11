@@ -12,6 +12,18 @@ needed), and real TTS (edge-tts, the shipped default provider, needs
 outbound internet but no API key).
 
 This is NOT a unit test double -- every hop actually leaves the process.
+
+SAFETY: this harness spawns a REAL AIAgent turn. If HERMES_KANBAN_TASK /
+HERMES_KANBAN_* env vars are present in the environment this script runs
+in, the spawned agent turn inherits the kanban-worker lifecycle system
+prompt and CAN take a real action against the live kanban board (this
+happened once during development of this route: the spawned turn called
+kanban_block on the very card this script verifies). Always run this via:
+    env -u HERMES_KANBAN_TASK -u HERMES_KANBAN_WORKSPACE \
+        -u HERMES_KANBAN_WORKSPACES_ROOT -u HERMES_KANBAN_DB \
+        -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_RUN_ID \
+        -u HERMES_KANBAN_CLAIM_LOCK \
+        python live_verify_voice_session.py
 """
 import asyncio
 import json
