@@ -1004,8 +1004,12 @@ def _mask_token_nonreusable(token: str) -> str:
 # bottom of redact_sensitive_text.
 #
 # A URL runs from its scheme to the first whitespace, quote, or shell
-# metacharacter that cannot appear unencoded in one.
-_URL_SPAN_RE = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://[^\s'"`<>\\|;]*""")
+# metacharacter that cannot appear unencoded in one. The scheme run is
+# bounded (<=32 chars total): real schemes are a few chars, and an
+# unbounded ``[A-Za-z0-9+.\-]*`` prefix retries ``://`` from every byte of
+# a long dotted run (quadratic while holding the GIL — upstream test
+# test_dotted_cfg_scan_stays_linear_with_keyword_elsewhere).
+_URL_SPAN_RE = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s'"`<>\\|;]*""")
 
 
 def _url_spans(text: str) -> list[tuple[int, int]]:
@@ -1026,6 +1030,12 @@ def _sub_outside_urls(pattern, repl, text: str) -> str:
     params pass through) without letting an unrelated URL switch redaction
     off for surrounding text.
     """
+    if "://" not in text:
+        # Fast path: no URL marker anywhere, so there are no spans to
+        # guard. This also keeps long dotted runs linear — running
+        # _url_spans over them retries the ``://`` literal from every
+        # byte (quadratic while holding the GIL).
+        return pattern.sub(repl, text)
     spans = _url_spans(text)
     if not spans:
         return pattern.sub(repl, text)
