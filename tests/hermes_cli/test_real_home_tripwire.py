@@ -249,6 +249,22 @@ def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, 
     assert _pm_generation_dirs([tmp_path / "checkout" / ".venv", tmp_path / "other" / "venv"]) == set()
 
 
+def test_manifest_metadata_probe_beside_checkout_is_exempt():
+    """PM environment discovery (payload_venv, store_root) probes for a sealed payload's
+    manifest.json beside the project root; in an in-home default install that probe stats
+    <HERMES_HOME>/manifest.json for metadata, which reads no Hermes state."""
+    from tests.home_io_guard import HomeIOGuard
+
+    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
+    guard.check(PROJECT_ROOT.parent / "manifest.json", metadata=True)
+    # But non-metadata or other sibling files still fail
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "manifest.json", metadata=False)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "config.yaml", metadata=True)
+
+
+
 def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):
     """A Hermes-launched shell hands pytest TMPDIR=<home>/cache/scratch (tagged by
     HERMES_SCRATCH_DIR). With that home guarded, honoring it would put the session
