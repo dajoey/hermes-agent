@@ -48,6 +48,12 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+_MANIFEST_CANDIDATE_STRS = tuple({
+    _normcase(os.fspath(p / "manifest.json")) for p in _INTERPRETER_PREFIXES
+} | {
+    _normcase(os.fspath(p.parent / "manifest.json")) for p in _INTERPRETER_PREFIXES
+})
+
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -120,6 +126,10 @@ class HomeIOGuard:
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
+            # Probing a sealed-payload manifest beside an in-home checkout or interpreter
+            # prefix during bootstrap / PM environment discovery reads no Hermes state.
+            if metadata and absolute in _MANIFEST_CANDIDATE_STRS:
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -127,8 +137,10 @@ class HomeIOGuard:
                     self.refuse(value)
             if resolved is None:
                 resolved = _normcase(os.path.realpath(absolute))
-            if metadata and resolved in roots:
+            if metadata and (resolved in roots or resolved in _MANIFEST_CANDIDATE_STRS):
                 return
+                return
+
             # A fixture symlink to the running interpreter resolves into its installation.
             for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(resolved, prefix):
