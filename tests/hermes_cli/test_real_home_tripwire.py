@@ -202,6 +202,24 @@ def test_resolving_a_path_entry_under_the_home_is_command_lookup(protected_home,
         guard.check(entry.parent, metadata=False)
 
 
+def test_path_entry_directory_metadata_exemption(protected_home, monkeypatch):
+    """Probing the PATH entry directory itself (e.g. os.path.isdir during binary
+    resolution) is permitted for metadata checks when the directory is on PATH."""
+    from tests.home_io_guard import HomeIOGuard
+
+    bin_dir = protected_home / "installs" / "venv" / "bin"
+    guard = HomeIOGuard(lambda: [protected_home])
+    monkeypatch.setenv("PATH", str(bin_dir))
+    guard.check(bin_dir, metadata=True)  # PATH directory probe permitted for metadata
+    # But non-metadata (file content read/write) or non-PATH directories still fail
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(bin_dir, metadata=False)
+    monkeypatch.setenv("PATH", str(protected_home.parent))
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(bin_dir, metadata=True)
+
+
+
 def test_checkout_inside_a_guarded_root_is_not_hermes_state():
     """The default install checks the repo out INSIDE the home (install.sh:
     INSTALL_DIR=$HERMES_HOME/hermes-agent): the checkout, its .venv and test
