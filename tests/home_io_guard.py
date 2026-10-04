@@ -54,6 +54,8 @@ _MANIFEST_CANDIDATE_STRS = tuple({
     _normcase(os.fspath(p.parent / "manifest.json")) for p in _INTERPRETER_PREFIXES
 })
 
+# Marker files ``hermes_state_guard._looks_like_hermes_root`` probes (see _called_from_home_discovery).
+_HERMES_HOME_MARKER_NAMES = frozenset({"config.yaml", ".env", "state.db"})
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -130,6 +132,14 @@ class HomeIOGuard:
             # prefix during bootstrap / PM environment discovery reads no Hermes state.
             if metadata and absolute in _MANIFEST_CANDIDATE_STRS:
                 return
+            # ``hermes_state_guard._looks_like_hermes_root`` stats ``<candidate home>/<marker>``
+            # to decide whether a directory is a Hermes home (SessionDB isolation discovery).
+            # On a developer host the candidate is the real home, so the existence probe would
+            # trip the guard; CI has no such home. Only that caller's marker-name stat is
+            # exempt: it reads no Hermes state, and any other stat or read still fails.
+            if metadata and os.path.basename(absolute) in _HERMES_HOME_MARKER_NAMES \
+                    and self._called_from_home_discovery():
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -149,6 +159,18 @@ class HomeIOGuard:
                     self.refuse(value)
         finally:
             self.checking.active = False
+
+    @staticmethod
+    def _called_from_home_discovery() -> bool:
+        frame = sys._getframe(2)
+        for _ in range(8):  # stat wrapper -> pathlib.stat -> exists -> genexpr -> any -> probe
+            if frame is None:
+                return False
+            if (frame.f_code.co_name == "_looks_like_hermes_root"
+                    and os.path.basename(frame.f_code.co_filename) == "hermes_state_guard.py"):
+                return True
+            frame = frame.f_back
+        return False
 
     def _refuse_installed_app_change(self, value, absolute):
         """Fail on a change to an installed app (already normalized, literal and resolved);
