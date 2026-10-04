@@ -139,7 +139,6 @@ class HomeIOGuard:
                 resolved = _normcase(os.path.realpath(absolute))
             if metadata and (resolved in roots or resolved in _MANIFEST_CANDIDATE_STRS):
                 return
-                return
 
             # A fixture symlink to the running interpreter resolves into its installation.
             for prefix in _INTERPRETER_PREFIX_STRS:
