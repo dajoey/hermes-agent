@@ -44,12 +44,19 @@ class _FakePool:
 
 def _agent(*, pool_reset=None, fallback_activated=False, provider="anthropic",
            model="claude-opus-5", primary_provider="anthropic"):
-    return SimpleNamespace(
+    ns = SimpleNamespace(
         provider=provider, model=model,
         _credential_pool=_FakePool(pool_reset) if pool_reset else None,
         _fallback_activated=fallback_activated,
         _primary_runtime={"provider": primary_provider},
     )
+    # Mirror agent.status_output.Agent._buffer_diagnostic_status: diagnostics
+    # forward to _buffer_status (upstream's _buffer_fallback_notice calls this
+    # when parking an unattended run on a rate limit).
+    ns._buffer_diagnostic_status = (
+        lambda message: ns._buffer_status(message) if hasattr(ns, "_buffer_status") else None
+    )
+    return ns
 
 
 RESET_IN_1H = staticmethod(lambda: time.time() + 3600)
