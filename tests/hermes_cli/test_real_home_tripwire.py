@@ -265,6 +265,22 @@ def test_manifest_metadata_probe_beside_checkout_is_exempt():
 
 
 
+def test_home_marker_discovery_probe_is_exempt_but_other_access_is_not(protected_home):
+    """SessionDB isolation discovery (hermes_state_guard._looks_like_hermes_root) stats
+    <candidate home>/config.yaml; on a host with a real home that must not trip the guard,
+    while a direct stat or read of the same file, or any other file, still must."""
+    import hermes_state_guard
+
+    marker = protected_home / "config.yaml"
+    # No marker exists in the disposable root (the guard forbids creating one): the probe
+    # must still run without tripping the guard.
+    assert hermes_state_guard._looks_like_hermes_root(protected_home) is False
+    for access in (marker.stat, marker.read_text, marker.exists,
+                   (protected_home / "file.txt").stat, (protected_home / "other.yaml").exists):
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            access()
+
+
 def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):
     """A Hermes-launched shell hands pytest TMPDIR=<home>/cache/scratch (tagged by
     HERMES_SCRATCH_DIR). With that home guarded, honoring it would put the session
