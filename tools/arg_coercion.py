@@ -23,6 +23,24 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if not args or not isinstance(args, dict):
         return args
 
+    # Tool-specific parameter normalization and alias coercion
+    if tool_name.endswith("wiki_grep"):
+        if "limit" in args and "max_results" not in args:
+            args["max_results"] = args.pop("limit")
+        if "page" in args:
+            page = args.pop("page")
+            if "folder" not in args and isinstance(page, str) and "/" in page:
+                args["folder"] = page.rsplit("/", 1)[0]
+    elif tool_name.endswith("wiki_append"):
+        args.pop("old", None)
+        args.pop("replace", None)
+    elif tool_name == "terminal":
+        if "command" not in args:
+            for alt in ("cmd", "script", "shell", "bash"):
+                if alt in args:
+                    args["command"] = args.pop(alt)
+                    break
+
     schema = registry.get_schema(tool_name)
     parameters = (schema or {}).get("parameters") or {}
     properties = parameters.get("properties")
