@@ -1644,6 +1644,17 @@ def _handle_terminal(args, **kw):
             "command in 'command'. Use execute_code(code=...) for Python; "
             "for shell, retry as terminal(command=...)."
         )
+    # Check for common command aliases if command is missing
+    if "command" not in args:
+        for alt in ("cmd", "script", "shell", "bash"):
+            if alt in args:
+                args["command"] = args[alt]
+                break
+    cmd = args.get("command")
+    if cmd is None or not isinstance(cmd, str) or not cmd.strip():
+        return tool_error(
+            "terminal requires a non-empty shell command in 'command'."
+        )
     # `notify` is the advertised interface (true → notify_on_complete,
     # [...] → watch_patterns); the legacy args stay accepted, explicit
     # `notify` wins. Notification INTENT on a foreground call is refused with

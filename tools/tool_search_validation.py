@@ -155,11 +155,14 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
         # Tolerate the model emitting the batch envelope as a JSON string —
         # mirror the per-entry `arguments` handling below (#114484).
         try:
-            raw_calls = json.loads(raw_calls)
+            raw_calls = json.loads(raw_calls, strict=False)
         except json.JSONDecodeError as e:
             return [], f"tool_call 'calls' is not valid JSON: {e}"
     if isinstance(raw_calls, dict):
-        raw_calls = [raw_calls]
+        if "calls" in raw_calls:
+            raw_calls = raw_calls["calls"]
+        else:
+            raw_calls = [raw_calls]
     if not isinstance(raw_calls, list) or not raw_calls:
         return [], "tool_call 'calls' must be a non-empty array of {name, arguments}"
 
@@ -181,7 +184,7 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
             raw_args = {}
         if isinstance(raw_args, str):
             try:
-                raw_args = json.loads(raw_args)
+                raw_args = json.loads(raw_args, strict=False)
             except json.JSONDecodeError as e:
                 return [], f"tool_call calls[{position}].arguments is not valid JSON: {e}"
         if not isinstance(raw_args, dict):
