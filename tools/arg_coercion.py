@@ -31,9 +31,6 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
             page = args.pop("page")
             if "folder" not in args and isinstance(page, str) and "/" in page:
                 args["folder"] = page.rsplit("/", 1)[0]
-    elif tool_name.endswith("wiki_append"):
-        args.pop("old", None)
-        args.pop("replace", None)
     elif tool_name == "terminal":
         if "command" not in args:
             for alt in ("cmd", "script", "shell", "bash"):
