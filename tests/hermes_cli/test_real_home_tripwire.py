@@ -304,6 +304,28 @@ def test_interrupted_update_marker_probe_is_exempt_but_other_access_is_not(prote
             access()
 
 
+def test_payload_manifest_probe_is_exempt_but_other_access_is_not(protected_home):
+    """pm.environments._payload_manifest (import time, via the pm dependency bootstrap)
+    reads <checkout>/../manifest.json to decide whether the checkout ships as a sealed
+    payload. On a default install the checkout lives inside the home, so beside-the-
+    checkout is the real home's own manifest.json; the probe reads no Hermes state (and
+    a manifest that does not name the checkout is discarded), so it must not trip the
+    guard; a direct read of the same path, or any other file in the home, still must."""
+    from pm.environments import _payload_manifest
+
+    from tests import home_io_guard
+
+    checkout = Path(home_io_guard.__file__).resolve().parent.parent
+    # Every install asks: in-home this reads <home>/manifest.json through the exemption,
+    # elsewhere it reads a path outside the guarded home. Missing/mistyped -> not a payload.
+    assert _payload_manifest(checkout.parent / "payload-tree") is None
+    for access in ((protected_home / "manifest.json").read_text,
+                   (protected_home / "manifest.json").open,
+                   (protected_home / "facts.json").read_text):
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            access()
+
+
 def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):
     """A Hermes-launched shell hands pytest TMPDIR=<home>/cache/scratch (tagged by
     HERMES_SCRATCH_DIR). With that home guarded, honoring it would put the session
