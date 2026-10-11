@@ -135,7 +135,13 @@ class HomeIOGuard:
                     return
             # Probing a sealed-payload manifest beside an in-home checkout or interpreter
             # prefix during bootstrap / PM environment discovery reads no Hermes state.
-            if metadata and absolute in _MANIFEST_CANDIDATE_STRS:
+            # ``pm.environments._payload_manifest`` (every install asks, at process bootstrap)
+            # reads the manifest beside the resolved checkout — metadata stats alone miss
+            # that read. Only that caller's non-destructive access is exempt; any other
+            # stat or read of the manifest, or any write, still fails.
+            if not destructive and absolute in _MANIFEST_CANDIDATE_STRS and (
+                metadata or self._called_from_payload_manifest_probe()
+            ):
                 return
             # ``hermes_state_guard._looks_like_hermes_root`` stats ``<candidate home>/<marker>``
             # to decide whether a directory is a Hermes home (SessionDB isolation discovery).
@@ -196,6 +202,19 @@ class HomeIOGuard:
                 return False
             if (frame.f_code.co_name == "restore_interrupted_pull"
                     and os.path.basename(frame.f_code.co_filename) == "_early_recovery.py"):
+                return True
+            frame = frame.f_back
+        return False
+
+    @staticmethod
+    def _called_from_payload_manifest_probe() -> bool:
+        frame = sys._getframe(2)
+        for _ in range(8):  # open wrapper -> pathlib.open -> read_text -> _payload_manifest
+            if frame is None:
+                return False
+            if (frame.f_code.co_name == "_payload_manifest"
+                    and os.path.basename(frame.f_code.co_filename) == "environments.py"
+                    and os.path.basename(os.path.dirname(frame.f_code.co_filename)) == "pm"):
                 return True
             frame = frame.f_back
         return False
