@@ -855,6 +855,27 @@ def test_booted_worker_drops_the_marker_before_any_job_child(monkeypatch):
     assert worker_bootstrap.WORKER_MARKER not in os.environ
 
 
+def test_worker_boots_from_external_worker_file_argv_without_env_marker(monkeypatch):
+    """When a worker is relaunched (e.g. via relaunch_command or after finish_worker_boot),
+    WORKER_MARKER is absent from os.environ, but '--external-worker-file' is in sys.argv.
+    worker_bootstrap must activate dependencies rather than skipping."""
+    from cron import worker_bootstrap
+    import pm.environments
+
+    activated = []
+    monkeypatch.setattr(pm.environments, "activate_dependencies", lambda root: activated.append(root))
+    monkeypatch.delenv(worker_bootstrap.WORKER_MARKER, raising=False)
+    monkeypatch.setattr(sys, "argv", ["cron.scheduler", "--external-worker-file", "/tmp/fake.json", "--ack-file", "/tmp/fake.ready"])
+
+    worker_bootstrap.worker_bootstrap()
+    assert len(activated) == 1
+
+    monkeypatch.setattr(sys, "argv", ["cron.scheduler", "tick"])
+    activated.clear()
+    worker_bootstrap.worker_bootstrap()
+    assert len(activated) == 0
+
+
 _REAL_BOOT_PROBE = """
 import json, sys
 try:
