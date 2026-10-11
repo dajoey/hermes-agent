@@ -57,6 +57,11 @@ _MANIFEST_CANDIDATE_STRS = tuple({
 # Marker files ``hermes_state_guard._looks_like_hermes_root`` probes (see _called_from_home_discovery).
 _HERMES_HOME_MARKER_NAMES = frozenset({"config.yaml", ".env", "state.db"})
 
+# Update markers ``hermes_cli._early_recovery.restore_interrupted_pull`` existence-probes before
+# deciding whether an interrupted update needs repair (see _called_from_interrupted_update_settle).
+_EARLY_RECOVERY_MARKER_NAMES = frozenset(
+    {"hermes-update-pull", "hermes-update-pull.claim", ".hermes-update-zip-swap"})
+
 
 def _within(path: str, prefix: str) -> bool:
     """``Path(path).is_relative_to(prefix)`` for two normalized, case-folded absolute strings."""
@@ -140,6 +145,17 @@ class HomeIOGuard:
             if metadata and os.path.basename(absolute) in _HERMES_HOME_MARKER_NAMES \
                     and self._called_from_home_discovery():
                 return
+            # ``hermes_cli._early_recovery.restore_interrupted_pull`` (reached at import time via
+            # ``hermes_bootstrap._settle_interrupted_update``) stats ``<git-dir>/hermes-update-pull``
+            # and ``<checkout>/.hermes-update-zip-swap`` to decide whether an interrupted update
+            # needs repair — before its own pytest-owns-the-checkout check runs. On a developer
+            # host the checkout (or its linked git dir) sits under the real home, so the existence
+            # probe would trip the guard; CI has no such home. Only that caller's marker-name
+            # metadata stats are exempt: they read no Hermes state, and any other stat or read
+            # still fails.
+            if metadata and os.path.basename(absolute) in _EARLY_RECOVERY_MARKER_NAMES \
+                    and self._called_from_interrupted_update_settle():
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -168,6 +184,18 @@ class HomeIOGuard:
                 return False
             if (frame.f_code.co_name == "_looks_like_hermes_root"
                     and os.path.basename(frame.f_code.co_filename) == "hermes_state_guard.py"):
+                return True
+            frame = frame.f_back
+        return False
+
+    @staticmethod
+    def _called_from_interrupted_update_settle() -> bool:
+        frame = sys._getframe(2)
+        for _ in range(8):  # stat wrapper -> pathlib.stat -> is_file -> restore_interrupted_pull
+            if frame is None:
+                return False
+            if (frame.f_code.co_name == "restore_interrupted_pull"
+                    and os.path.basename(frame.f_code.co_filename) == "_early_recovery.py"):
                 return True
             frame = frame.f_back
         return False

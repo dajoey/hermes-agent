@@ -281,6 +281,29 @@ def test_home_marker_discovery_probe_is_exempt_but_other_access_is_not(protected
             access()
 
 
+def test_interrupted_update_marker_probe_is_exempt_but_other_access_is_not(protected_home, tmp_path):
+    """hermes_cli._early_recovery.restore_interrupted_pull (import time, via
+    hermes_bootstrap._settle_interrupted_update) existence-probes <git-dir>/hermes-update-pull
+    and <checkout>/.hermes-update-zip-swap. On this host a throwaway checkout lives outside the
+    real home while its linked git dir sits inside it, so those marker stats must not trip the
+    guard; a direct stat or read of the same markers, or any other file in the home, still must."""
+    from hermes_cli import _early_recovery
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    # Throwaway-checkout shape: the checkout lives outside the guarded home, its linked git
+    # dir inside it. Nothing is created inside the home — the probe only stats the marker.
+    (checkout / ".git").write_text(f"gitdir: {protected_home / 'wt-git'}\n", encoding="utf-8")
+    # Nothing to repair: the fast path stats both markers through the exemption and returns.
+    assert _early_recovery.restore_interrupted_pull(checkout) is False
+    for access in ((protected_home / "wt-git" / "hermes-update-pull").stat,
+                   (protected_home / "wt-git" / "hermes-update-pull").read_text,
+                   (protected_home / ".hermes-update-zip-swap").exists,
+                   (protected_home / "file.txt").stat):
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            access()
+
+
 def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):
     """A Hermes-launched shell hands pytest TMPDIR=<home>/cache/scratch (tagged by
     HERMES_SCRATCH_DIR). With that home guarded, honoring it would put the session
