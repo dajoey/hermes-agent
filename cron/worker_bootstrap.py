@@ -37,18 +37,21 @@ must stay, because ``cron.jobs`` needs dependencies before ``__main__`` can run.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 # Set by ``_launch_external_cron_worker`` in the child's env and consumed by
 # ``finish_worker_boot()`` -- after any relaunch, before the ack -- so it never reaches the
 # worker's own children; they inherit the activated PYTHONPATH instead.
 # Distinct from ``_HERMES_CRON_EXTERNAL_WORKER`` (the owning execution id) in scheduler.py.
+# External workers are also identified by ``--external-worker-file`` in sys.argv, which
+# survives across relaunches even when the env marker was consumed.
 WORKER_MARKER = "_HERMES_CRON_WORKER_BOOT"
 
 
 def worker_bootstrap() -> None:
-    """Run PM's dependency boot in the marked external worker (again after a relaunch)."""
-    if not os.environ.get(WORKER_MARKER):
+    """Run PM's dependency boot in the external worker (including after a relaunch)."""
+    if not os.environ.get(WORKER_MARKER) and "--external-worker-file" not in sys.argv:
         return
     from pm.environments import activate_dependencies
 
