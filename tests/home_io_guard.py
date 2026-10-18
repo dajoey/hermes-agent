@@ -162,6 +162,29 @@ class HomeIOGuard:
             if metadata and os.path.basename(absolute) in _EARLY_RECOVERY_MARKER_NAMES \
                     and self._called_from_interrupted_update_settle():
                 return
+            # ``pm.environments.owning_home_root`` / ``pm.install._installed_location`` /
+            # ``pm.user_facing.user_facing_path`` / the shell tool's managed-runtime PATH
+            # construction (PM dependency-state discovery and tool resolution, reached from
+            # env setup on every command) decide which data root owns this checkout and what
+            # its store provides: they stat ``<candidate home>/installs/<install-key>/`` and
+            # the candidate stores' facts.json per candidate, stat the store interpreter the
+            # checkout's launcher execs, realpath the candidates' stores to match one
+            # (``_launcher_bound_root``), read the owning store's registry facts.json, and
+            # existence-check and list the store entries and dirs it hands the shell as PATH
+            # candidates (a package binary() globs its whole store entry). On a
+            # developer host the checkout sits INSIDE its home (install.sh:
+            # INSTALL_DIR=$HERMES_HOME/hermes-agent), so the candidate IS the real home and
+            # the probes would trip the guard; CI has no such home. Only that call tree's
+            # metadata stats under an installs/ or tools/ store segment and its reads and
+            # listings under the tools/ store are exempt: they read no Hermes state — writes
+            # and deletions arrive here destructive and still fail.
+            if not destructive and self._called_from_owner_discovery() and (
+                    (metadata and (f"{os.sep}installs{os.sep}" in absolute
+                                   or f"{os.sep}tools{os.sep}" in absolute
+                                   or absolute.endswith(f"{os.sep}installs")
+                                   or absolute.endswith(f"{os.sep}tools")))
+                    or f"{os.sep}tools{os.sep}" in absolute):
+                return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -202,6 +225,31 @@ class HomeIOGuard:
                 return False
             if (frame.f_code.co_name == "restore_interrupted_pull"
                     and os.path.basename(frame.f_code.co_filename) == "_early_recovery.py"):
+                return True
+            frame = frame.f_back
+        return False
+
+    @staticmethod
+    def _called_from_owner_discovery() -> bool:
+        def pm_module(filename: str, basename: str) -> bool:
+            return (os.path.basename(filename) == basename
+                    and os.path.basename(os.path.dirname(filename)) == "pm")
+
+        frame = sys._getframe(2)
+        for _ in range(12):
+            # metadata stats: stat wrapper -> pathlib.stat -> is_file/realpath -> discovery;
+            # registry read: open wrappers -> _read -> Facts.__init__ -> _facts -> resolver
+            if frame is None:
+                return False
+            name = frame.f_code.co_name
+            filename = frame.f_code.co_filename
+            if (pm_module(filename, "environments.py") and name == "owning_home_root") \
+                    or (pm_module(filename, "install.py") and name == "_installed_location") \
+                    or (pm_module(filename, "user_facing.py") and name == "user_facing_path") \
+                    or (name == "_managed_runtime_path_entries"
+                        and os.path.basename(filename) == "local.py"
+                        and os.path.basename(os.path.dirname(filename)) == "environments"
+                        and os.path.basename(os.path.dirname(os.path.dirname(filename))) == "tools"):
                 return True
             frame = frame.f_back
         return False
