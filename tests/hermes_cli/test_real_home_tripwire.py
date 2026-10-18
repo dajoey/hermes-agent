@@ -328,19 +328,24 @@ def test_payload_manifest_probe_is_exempt_but_other_access_is_not(protected_home
 
 def test_owner_discovery_install_facts_probe_is_exempt_but_other_access_is_not(protected_home):
     """pm.environments.owning_home_root (PM dependency-state discovery, reached from the
-    shell tool's env resolution on every command) existence-probes
-    <candidate home>/installs/<install-key>/facts.json, stats the candidate stores and the
-    store interpreter the checkout's launcher execs, and reads the owning store's registry
-    facts.json. On a default install the checkout lives inside its home (install.sh:
-    INSTALL_DIR=$HERMES_HOME/hermes-agent), so the candidate IS the real home; the discovery
-    reads no Hermes state, so it must not trip the guard; a direct stat or read of the same
-    file, or any other file in the home, still must."""
+    shell tool's env resolution on every command) resolves the checkout path it is handed
+    and existence-probes <candidate home>/installs/<install-key>/facts.json per candidate
+    root. On a default install the checkout lives inside its home (install.sh:
+    INSTALL_DIR=$HERMES_HOME/hermes-agent), so that resolution and probe run against the
+    guarded REAL home: before the owner-discovery exemption the first such stat tripped
+    the guard (14 test_file_write_safety failures at the 2026-10-18 tip) — the regression
+    pinned here. The end-to-end call below hands the discovery a synthetic checkout path
+    under the disposable protected root, under an installs/ segment so every path the call
+    resolves and probes lies inside the guarded root, and it must complete (fresh-install
+    shape: no owner state exists there, so it finds nothing); a direct stat or read of the
+    same files, or any other file in the home, still must trip."""
     from pm.environments import owning_home_root
 
-    # The real in-home shape, end to end: the checkout's parent is a guarded root on this
-    # host (a CI checkout names no real state, so this is vacuous there). It must run to
-    # completion without tripping the guard.
-    owning_home_root(PROJECT_ROOT)
+    # End to end inside the guarded root: resolving the checkout path and the per-candidate
+    # installs/<key>/facts.json probe are metadata stats under an installs/ segment of the
+    # guarded root. Before the exemption the first of them refused and this call raised;
+    # with it the discovery runs to completion and, finding no owner state, returns None.
+    assert owning_home_root(protected_home / "installs" / "k" / "hermes-agent") is None
     # Direct access to an install-state file (or anything else in a home) still fails: only
     # the discovery call tree's metadata stats and registry read are exempt. Nothing is
     # created inside the home — the guard forbids it, and the refusal is lexical.
