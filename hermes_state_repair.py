@@ -632,9 +632,16 @@ def apply_durability_barriers(conn: sqlite3.Connection) -> bool:
     from hermes_state_wal import _apply_synchronous_pragma
     ok = _reapply_durability_barriers(conn)
     with contextlib.suppress(Exception):
-        from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids an import cycle
-        if (raw_synchronous := cfg_get(load_config_readonly(), "database", "synchronous", default=None)) is not None:
-            _apply_synchronous_pragma(conn, raw_synchronous, db_label="state.db (guest)")
+        from hermes_cli.config import (  # local: avoids an import cycle
+            cfg_get, load_config_readonly, suppress_env_ref_warnings)
+        # An sqlite-pragma sample read on a scopeless gateway thread (every
+        # async-delegation state.db open): expanding the profile's whole config
+        # here warned "Config ref ... is not set" for every unrelated ${env:}
+        # ref — the recurring Config-ref burst in the gateway journal. Silence
+        # is scoped to this read; normal config loads keep the warning.
+        with suppress_env_ref_warnings():
+            if (raw_synchronous := cfg_get(load_config_readonly(), "database", "synchronous", default=None)) is not None:
+                _apply_synchronous_pragma(conn, raw_synchronous, db_label="state.db (guest)")
     return ok
 
 

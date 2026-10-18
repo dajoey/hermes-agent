@@ -10,6 +10,7 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 drop_stale_root_modules()
 
 import copy
+import contextvars
 import difflib
 import json
 import logging
@@ -1538,6 +1539,27 @@ def _env_ref_lookup(name: str) -> Optional[str]:
     return _get_secret(name)
 
 
+_REF_EXPANSION_QUIET: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "hermes_ref_expansion_quiet", default=False)
+
+
+@contextmanager
+def suppress_env_ref_warnings():
+    """Silence unresolved-``${env:}``-ref expansion warnings within this block.
+
+    Scope: ONLY the "is not set" warning in ``_env_expand_match``. Expansion
+    results are unchanged (unresolved refs stay verbatim) and nothing outside
+    the block changes behaviour. Intended for one-value infra reads on
+    scopeless gateway threads — sqlite pragma sampling, never user-facing
+    config loads, which keep the warning as the user's detection signal.
+    """
+    token = _REF_EXPANSION_QUIET.set(True)
+    try:
+        yield
+    finally:
+        _REF_EXPANSION_QUIET.reset(token)
+
+
 def _env_expand_match(m: re.Match) -> str:
     """Expand one ``${VAR}`` (legacy bare name) or ``${env:VAR}`` (Cursor-style SecretRef).
     Other SecretRef sources (``file:``, ``bitwarden:``, ``vault:``...) are NOT resolved here:
@@ -1559,9 +1581,10 @@ def _env_expand_match(m: re.Match) -> str:
     if val is not None:
         return val
     if inner.startswith("env:"):
-        logger.warning(
-            "Config ref %r: %s is not set (check ~/.hermes/.env); "
-            "keeping the literal placeholder", raw, name)
+        if not _REF_EXPANSION_QUIET.get():
+            logger.warning(
+                "Config ref %r: %s is not set (check ~/.hermes/.env); "
+                "keeping the literal placeholder", raw, name)
     return raw
 
 
