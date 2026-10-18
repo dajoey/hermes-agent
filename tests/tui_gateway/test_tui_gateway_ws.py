@@ -3,6 +3,7 @@ import concurrent.futures
 import contextlib
 import datetime
 import json
+import logging
 import threading
 
 import pytest
@@ -311,6 +312,65 @@ def test_ws_failed_reply_from_dispatcher_ends_the_connection(monkeypatch):
 
     asyncio.run(scenario())
     assert log == ["dispatch:fast", "done:fast", "teardown"]
+
+
+def test_ws_send_failure_latches_starlette_receive_into_a_client_disconnect(monkeypatch, caplog):
+    """A client that dies between a dispatcher reply send and the next receive takes the normal
+    disconnect path. The failed send latches the transport closed, and starlette's client state latched
+    with it, so the parked receive raises RuntimeError('WebSocket is not connected...') instead of
+    WebSocketDisconnect (2026-10-18 04:38 journal: a routine TUI disconnect closed this way). It must not
+    resurface as a receive_failed ERROR traceback."""
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
+    log = []
+
+    def fake_dispatch(req, transport):
+        log.append(f"dispatch:{req.get('method')}")
+        return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"method": req.get("method")}}
+
+    def fake_close_sessions(transport, end_reason):
+        log.append("teardown")
+        return 0, 0
+
+    monkeypatch.setattr(server, "dispatch", fake_dispatch)
+    monkeypatch.setattr(server, "_close_sessions_for_transport", fake_close_sessions)
+
+    class FakeWS:
+        def __init__(self):
+            self.sends = 0
+            self.received = 0
+            self.send_failed = asyncio.Event()
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, line):
+            self.sends += 1
+            if self.sends >= 2:  # gateway.ready went out; the peer is gone by the reply
+                self.send_failed.set()
+                raise ws_mod._WebSocketDisconnect()
+
+        async def receive_text(self):
+            self.received += 1
+            if self.received == 1:
+                return json.dumps(_rpc(35, "cron.status"))
+            # starlette: the failed send latched the client state, so the parked receive
+            # raises its not-connected RuntimeError instead of WebSocketDisconnect.
+            await self.send_failed.wait()
+            raise RuntimeError('WebSocket is not connected. Need to call "accept" first.')
+
+        async def close(self):
+            pass
+
+    with caplog.at_level(logging.INFO, logger="tui_gateway.ws"):
+        asyncio.run(ws_mod.handle_ws(FakeWS()))
+
+    assert log == ["dispatch:cron.status", "teardown"]
+    # The routine disconnect must not resurface as a receive-failed ERROR traceback...
+    assert [r for r in caplog.records if r.name == "tui_gateway.ws" and r.levelno >= logging.ERROR] == []
+    # ...and the close summary must name it as the client disconnect it is.
+    closed = [r for r in caplog.records if "ws closed peer=" in r.getMessage()]
+    assert len(closed) == 1
+    assert "reason=client_disconnect_after_send_failure" in closed[0].getMessage()
 
 
 def test_ws_transport_serializes_concurrent_sends():

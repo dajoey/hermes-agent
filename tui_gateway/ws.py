@@ -581,7 +581,16 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             except _WebSocketDisconnect as exc:
                 disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
                 break
-            except Exception:
+            except Exception as exc:
+                if transport is not None and transport.closed:
+                    # A latched send failure (dead peer, send deadline, fanout abort) latched starlette's
+                    # client state with it, so the parked receive raises its "WebSocket is not connected.
+                    # Need to call accept first" RuntimeError instead of WebSocketDisconnect. That is the
+                    # same dropped client arriving through the receive side: the normal disconnect path,
+                    # not a receive failure. It used to log a full ERROR traceback and close as
+                    # receive_failed (journal 2026-10-18 04:38 ET, the nightly-dream cron window).
+                    disconnect_reason = f"client_disconnect_after_send_failure(error_type={type(exc).__name__})"
+                    break
                 disconnect_reason = "receive_failed"
                 _log.exception("ws receive failed peer=%s", peer)
                 break
