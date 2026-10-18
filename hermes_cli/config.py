@@ -1550,7 +1550,10 @@ def suppress_env_ref_warnings():
     Scope: ONLY the "is not set" warning in ``_env_expand_match``. Expansion
     results are unchanged (unresolved refs stay verbatim) and nothing outside
     the block changes behaviour. Intended for one-value infra reads on
-    scopeless gateway threads — sqlite pragma sampling, never user-facing
+    scopeless gateway threads — sqlite pragma sampling — and for the
+    import-time provider-injection discovery read in
+    ``_inject_profile_env_vars`` (it runs pre-dotenv on every bootstrap,
+    twice per gateway start via the bootstrap re-exec). Never user-facing
     config loads, which keep the warning as the user's detection signal.
     """
     token = _REF_EXPANSION_QUIET.set(True)
@@ -3858,10 +3861,22 @@ def config_command(args):
 
 def _inject_profile_env_vars() -> None:
     """Expose env_vars of every ``auth_type="api_key"`` provider in providers/ via OPTIONAL_ENV_VARS
-    without editing this file."""
+    without editing this file.
+
+    Runs at module import — on both bootstrap interpreter passes, always
+    before ``load_hermes_dotenv()`` and with no secret scope installed. Its
+    provider discovery reads ``plugins.enabled`` through a full expanding
+    ``load_config()``, so unguarded it warns every unresolved ``${env:}``
+    ref in the config on every process start (twice per gateway restart).
+    The values hydrate later (dotenv, then the per-turn secret scope), so
+    the import-time read resolves silently; user-facing loads keep the
+    warning as the detection signal.
+    """
     try:
         from providers import list_providers
-        for _pp in list_providers():
+        with suppress_env_ref_warnings():
+            _providers = list_providers()
+        for _pp in _providers:
             if _pp.auth_type != "api_key":
                 continue
             for _var in _pp.env_vars:
