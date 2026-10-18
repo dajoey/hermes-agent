@@ -326,6 +326,33 @@ def test_payload_manifest_probe_is_exempt_but_other_access_is_not(protected_home
             access()
 
 
+def test_owner_discovery_install_facts_probe_is_exempt_but_other_access_is_not(protected_home):
+    """pm.environments.owning_home_root (PM dependency-state discovery, reached from the
+    shell tool's env resolution on every command) existence-probes
+    <candidate home>/installs/<install-key>/facts.json, stats the candidate stores and the
+    store interpreter the checkout's launcher execs, and reads the owning store's registry
+    facts.json. On a default install the checkout lives inside its home (install.sh:
+    INSTALL_DIR=$HERMES_HOME/hermes-agent), so the candidate IS the real home; the discovery
+    reads no Hermes state, so it must not trip the guard; a direct stat or read of the same
+    file, or any other file in the home, still must."""
+    from pm.environments import owning_home_root
+
+    # The real in-home shape, end to end: the checkout's parent is a guarded root on this
+    # host (a CI checkout names no real state, so this is vacuous there). It must run to
+    # completion without tripping the guard.
+    owning_home_root(PROJECT_ROOT)
+    # Direct access to an install-state file (or anything else in a home) still fails: only
+    # the discovery call tree's metadata stats and registry read are exempt. Nothing is
+    # created inside the home — the guard forbids it, and the refusal is lexical.
+    for access in ((protected_home / "installs" / "k" / "facts.json").exists,
+                   (protected_home / "installs" / "k" / "facts.json").read_text,
+                   (protected_home / "installs" / "k").mkdir,
+                   (protected_home / "config.yaml").stat,
+                   (protected_home / "file.txt").stat):
+        with pytest.raises(AssertionError, match="REAL hermes home"):
+            access()
+
+
 def test_hermes_exported_scratch_tmp_is_not_the_test_temp_root(tmp_path):
     """A Hermes-launched shell hands pytest TMPDIR=<home>/cache/scratch (tagged by
     HERMES_SCRATCH_DIR). With that home guarded, honoring it would put the session
