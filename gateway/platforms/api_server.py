@@ -465,7 +465,7 @@ def _normalize_image_part(part: dict[str, Any]) -> dict[str, Any]:
     return image_part
 
 
-def _decode_file_part(part: Dict[str, Any]) -> tuple[bytes, str, str]:
+def _decode_file_part(part: dict[str, Any]) -> tuple[bytes, str, str]:
     """Decode one OpenAI ``file`` / ``input_file`` content part -> ``(data, filename, mime)``.
 
     Accepts both spellings: Chat Completions nests the payload under ``file``
@@ -483,7 +483,7 @@ def _decode_file_part(part: Dict[str, Any]) -> tuple[bytes, str, str]:
     import binascii
 
     nested = part.get("file")
-    source: Dict[str, Any] = nested if isinstance(nested, dict) else part
+    source: dict[str, Any] = nested if isinstance(nested, dict) else part
     for ref_key in ("file_id", "file_url"):
         if source.get(ref_key) or part.get(ref_key):
             raise ValueError(
@@ -574,7 +574,7 @@ async def _materialize_file_parts(content: Any) -> Any:
     from gateway.run import _build_document_context_note
 
     profile = _api_request_profile.get() or "default"
-    normalized: List[Any] = []
+    normalized: list[Any] = []
     for part in _cap_list(content):
         if not (isinstance(part, dict)
                 and str(part.get("type") or "").strip().lower() in _FILE_PART_TYPES):
@@ -2695,7 +2695,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_id = (request.query.get("session_id") or "").strip()
         if not session_id:
             raise web.HTTPBadRequest(reason="session_id query parameter is required")
-        session, err = await self._get_existing_session_or_404(session_id)
+        _session, err = await self._get_existing_session_or_404(session_id)
         if err:
             raise web.HTTPNotFound(reason=f"Session not found: {session_id}")
 
@@ -2835,7 +2835,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_model = stored_model if (stored_model and route is None) else None
         history = await self._conversation_history_for_session(session_id)
         try:
-            result, usage = await self._run_agent(
+            result, _usage = await self._run_agent(
                 user_message=transcript,
                 conversation_history=history,
                 session_id=session_id,
@@ -2884,7 +2884,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         """
         import tempfile
 
-        def _transcribe_scoped() -> Dict[str, Any]:
+        def _transcribe_scoped() -> dict[str, Any]:
             from tools.voice_mode import transcribe_recording
 
             fd, path = tempfile.mkstemp(prefix="hermes-voice-session-", suffix=".webm")
@@ -2963,9 +2963,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         category), the same set ``/skills list`` shows."""
         try:
             from tools.skills_tool import find_all_skills, sort_skills
+            # include_editorial is gone from find_all_skills on this base (Collective
+            # Wisdom revert); passing it TypeErrors and 500s every bearer skills list.
             skills = sort_skills(
                 find_all_skills(
-                    skip_disabled=False, include_editorial=True
+                    skip_disabled=False
                 )
             )
         except Exception:
