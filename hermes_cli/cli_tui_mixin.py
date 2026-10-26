@@ -1657,7 +1657,14 @@ class CLITuiMixin:
         self._tui_paste_counter += 1
         paste_dir = _hermes_home / "pastes"
         paste_dir.mkdir(parents=True, exist_ok=True)
-        paste_file = paste_dir / f"paste_{self._tui_paste_counter}_{datetime.now().strftime('%H%M%S')}.txt"
+        # The counter restarts at 1 in every fresh TUI and the timestamp only has second
+        # resolution, so two panes of one profile pasting within the same second wrote the
+        # SAME file; submit-time expansion of the placeholder then delivered the last
+        # writer's text to every pane. pid + random suffix keeps each paste file unique
+        # without a directory scan.
+        import secrets
+        uniq = f"{os.getpid()}-{secrets.token_hex(3)}"
+        paste_file = paste_dir / f"paste_{self._tui_paste_counter}_{datetime.now().strftime('%H%M%S')}_{uniq}.txt"
         paste_file.write_text(text, encoding="utf-8")
         logger.info(
             "Collapsed paste #%d: %d lines, %d chars -> %s" + (" (fallback)" if fallback else ""),
