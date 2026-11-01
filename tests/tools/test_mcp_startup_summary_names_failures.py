@@ -65,3 +65,34 @@ def test_summary_marks_candidate_skipped_for_cooldown(caplog, _clean_registry):
 
     summaries = _summaries(caplog)
     assert len(summaries) == 1 and "cooled" in summaries[0] and "cooldown" in summaries[0], summaries
+
+
+@pytest.fixture
+def _clean_adopted_registry():
+    from tools import mcp_tool
+
+    yield
+    with mcp_tool._lock:
+        mcp_tool._servers.pop(("A", "spark"), None)
+        mcp_tool._server_tool_scopes.pop(("A", "spark"), None)
+
+
+def test_summary_counts_adopted_shared_connection_connected(caplog, monkeypatch, _clean_adopted_registry):
+    """Under multiplex, a profile that adopted another profile's live connection owns no
+    connection key of its own: the summary must count the adopted server as connected, not
+    report ``0 tool(s) from 0 server(s) (1 failed: ... not attempted (in retry cooldown))``
+    while the profile's tools are registered and callable."""
+    from tools import mcp_tool
+    from tools.mcp_tool_discovery import _log_summary
+
+    monkeypatch.setattr(mcp_tool, "_mcp_registry_scope", lambda: "B")
+    with mcp_tool._lock:
+        mcp_tool._servers[("A", "spark")] = SimpleNamespace(_registered_tool_names=["wiki_append", "wiki_read"])
+        mcp_tool._server_tool_scopes[("A", "spark")] = {"B"}
+    with caplog.at_level(logging.INFO, logger="tools.mcp_tool"):
+        _log_summary("  MCP:", ["spark"])
+
+    summaries = _summaries(caplog)
+    assert len(summaries) == 1, summaries
+    assert "2 tool(s) from 1 server(s)" in summaries[0], summaries
+    assert "failed" not in summaries[0], summaries
