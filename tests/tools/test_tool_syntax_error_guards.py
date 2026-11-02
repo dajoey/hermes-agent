@@ -83,3 +83,42 @@ def test_tool_call_schema_does_not_claim_local_batching():
     desc = tool_call_def["description"]
     assert "Independent calls may be batched together" not in desc
     assert "one" in desc.lower() or "single" in desc.lower()
+
+
+def test_tool_call_calls_json_trailing_comma_repaired():
+    # cron_1c9fac404210 (2026-10-08) died on "Expecting property name enclosed
+    # in double quotes" — the trailing-comma family. Auto-validate: repair and
+    # dispatch instead of bouncing the payload back for an identical retry.
+    raw = '[{"name": "terminal", "arguments": {"command": "echo hi"}},]'
+    entries, err = normalize_tool_call_entries({"calls": raw})
+    assert err is None
+    assert entries == [{"name": "terminal", "arguments": {"command": "echo hi"}}]
+
+
+def test_tool_call_arguments_json_trailing_comma_repaired():
+    raw = [{"name": "terminal", "arguments": '{"command": "echo hi",}'}]
+    entries, err = normalize_tool_call_entries({"calls": raw})
+    assert err is None
+    assert entries[0]["arguments"] == {"command": "echo hi"}
+
+
+def test_tool_call_calls_json_error_shows_the_spot():
+    # The cited failure gave only "line 1 column 925 (char 924)" of a long
+    # payload; the model resent the identical string twice. The error must
+    # quote the offending bytes and forbid an unchanged resend.
+    raw = '[{"name": "terminal" "arguments": {}}]'
+    entries, err = normalize_tool_call_entries({"calls": raw})
+    assert entries == []
+    assert "'calls' is not valid JSON" in err
+    assert "near:" in err
+    assert '"arguments"' in err  # the offending bytes are quoted
+    assert "resend the payload unchanged" in err
+
+
+def test_tool_call_arguments_json_error_shows_the_spot():
+    raw = [{"name": "terminal", "arguments": "{'command': 'echo hi'}"}]
+    entries, err = normalize_tool_call_entries({"calls": raw})
+    assert entries == []
+    assert "arguments is not valid JSON" in err
+    assert "near:" in err
+    assert "resend the payload unchanged" in err

@@ -138,6 +138,41 @@ def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str
         return None
 
 
+_JSON_FIX_HINT = (" Most often this is a trailing comma before '}' or ']', a Python-style "
+                  "single-quoted string, or an unescaped newline. Fix the quoted spot and "
+                  "resend the corrected JSON — never resend the payload unchanged.")
+
+
+def _json_error_with_context(raw: str, exc: json.JSONDecodeError) -> str:
+    """The decode error plus the offending bytes. 'line 1 column 925 (char 924)' alone made
+    the model resend an identical payload twice (default:cron_1c9fac404210, 2026-10-08)."""
+    pos = min(max(exc.pos, 0), len(raw))
+    start, end = max(0, pos - 60), min(len(raw), pos + 60)
+    snippet = raw[start:end].replace("\n", "\\n").replace("\t", "\\t")
+    around = f"{'...' if start else ''}{snippet}{'...' if end < len(raw) else ''}"
+    return f"{exc}; near: {around} (char {pos}).{_JSON_FIX_HINT}"
+
+
+def _loads_model_json(raw: str) -> tuple[Any, Optional[str]]:
+    """Parse a model-emitted JSON payload leniently: control characters tolerated
+    (``strict=False``), then a trailing-comma repair (the 'Expecting property name enclosed
+    in double quotes' family — the payload cron_1c9fac404210 actually sent). Anything still
+    unparseable returns a contextual error naming the spot instead of a bare decode message.
+    Returns ``(value, None)`` or ``(None, error_message)``."""
+    error: Optional[str] = None
+    try:
+        return json.loads(raw, strict=False), None
+    except json.JSONDecodeError as exc:
+        error = _json_error_with_context(raw, exc)
+    repaired = re.sub(r",\s*([}\]])", r"\1", raw)
+    if repaired != raw:
+        try:
+            return json.loads(repaired, strict=False), None
+        except json.JSONDecodeError:
+            pass
+    return None, error
+
+
 def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Normalize ``tool_call`` arguments into a ``calls[]`` list of entries.
 
@@ -156,10 +191,9 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
     if isinstance(raw_calls, str):
         # Tolerate the model emitting the batch envelope as a JSON string —
         # mirror the per-entry `arguments` handling below (#114484).
-        try:
-            raw_calls = json.loads(raw_calls, strict=False)
-        except json.JSONDecodeError as e:
-            return [], f"tool_call 'calls' is not valid JSON: {e}"
+        raw_calls, err = _loads_model_json(raw_calls)
+        if err:
+            return [], f"tool_call 'calls' is not valid JSON: {err}"
     if isinstance(raw_calls, dict):
         if "calls" in raw_calls:
             raw_calls = raw_calls["calls"]
@@ -185,10 +219,9 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
             # validate_deferred_call_args instead of an opaque JSON parse error.
             raw_args = {}
         if isinstance(raw_args, str):
-            try:
-                raw_args = json.loads(raw_args, strict=False)
-            except json.JSONDecodeError as e:
-                return [], f"tool_call calls[{position}].arguments is not valid JSON: {e}"
+            raw_args, arg_err = _loads_model_json(raw_args)
+            if arg_err:
+                return [], f"tool_call calls[{position}].arguments is not valid JSON: {arg_err}"
         if not isinstance(raw_args, dict):
             return [], f"tool_call calls[{position}].arguments must be an object"
         entries.append({"name": name, "arguments": raw_args})
