@@ -294,7 +294,7 @@ _CONNSTR_GATE = re.compile(r"(?:AccountKey|SharedAccessKey|SharedAccessSignature
 # _ENV_ASSIGN_RE above (kanban t_ca4ece8b) — ``auth_token="Bearer <secret>"``
 # hit the identical quote-vs-\S+ bug.
 _ENV_ASSIGN_LOWER_RE = re.compile(
-    rf"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))"
+    r"(?<![a-z0-9_])([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))"
     r"\s*=\s*(['\"])?"
     r"((?(2)(?:(?!\2)[^\r\n]){1,500}|\S+))"
     r"(?(2)\2)",
@@ -363,7 +363,7 @@ def _redact_generic_quoted_var(m):
 # ``***``, not _mask_token's head/tail mask — the head chars are pure secret
 # (same rationale as _ARGV_CRED_RE).
 _BARE_CODE_ASSIGN_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(api_key|key|token|secret|password)(\s+=\s+)(['\"])([^'\"\s:/\\]+)\3",
+    r"(?<![A-Za-z0-9_])(api_key|key|token|secret|password)(\s+=\s+)(['\"])([^'\"\s:/\\]+)\3",
     re.IGNORECASE,
 )
 _BARE_CODE_ASSIGN_HINT_RE = re.compile(
@@ -423,6 +423,31 @@ _ARGV_CRED_HINT_RE = re.compile(
     r"sshpass|SSHPASS=|mysql|--password|--pass\b|--user|curl|wget|smbclient|mosquitto_",
     re.IGNORECASE,
 )
+
+
+def _redact_argv_cred(m) -> str:
+    """Mask an argv credential, keeping the flag readable (see _ARGV_CRED_RE).
+
+    Value guards ported from _mask_flag_value (upstream's flag/connection-string
+    render): a redaction marker, a variable reference, a bare number, a help-text
+    placeholder (``--password PASSWORD``, ``psql --password -h db``) and a plain
+    path reference are not credentials — masking them corrupted ``--help`` output
+    and made commands unreplayable. Everything else keeps the commit's own rule:
+    full ``***``, never _mask_token's head/tail mask (the head of a bare password
+    is pure secret).
+    """
+    stripped = m.group("val").strip("'\"")
+    if not stripped or _REDACTION_MARKER_RE.fullmatch(stripped):
+        return m.group(0)
+    if stripped[0] in "$<{%":
+        return m.group(0)  # ``--password=$DB_PASS`` names a variable, not a credential
+    if stripped.isdigit():
+        return m.group(0)  # ``--token 60`` is a timeout, not a credential
+    if m.group("q") == "" and (_is_flag_placeholder(m.group("val"))
+                               or _is_flag_path_reference(m.group("flag").rstrip(), stripped)):
+        return m.group(0)
+    return f"{m.group('flag')}{m.group('q')}***{m.group('q')}"
+
 
 # Lowercase / dotted config-file keys (``spring.datasource.password=x``,
 # line-start ``password=x``). Carve-outs vs prose/code/URLs: values stop at
@@ -1850,6 +1875,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         # The leak this closes is on the log/tool-output/compaction side.
         if _ARGV_CRED_HINT_RE.search(text):
             text = _ARGV_CRED_RE.sub(
+                # Guards (placeholder/path/variable/marker) live in
+                # _redact_argv_cred, ported from upstream's _mask_flag_value.
                 # Full ``***``, NOT _mask_token's head/tail mask. That mask
                 # exists so a prefixed API key stays identifiable
                 # (``ghp_S1...Pn2T``) — the head is a type marker, not secret.
@@ -1857,7 +1884,7 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
                 # pure secret and carry no diagnostic value, and _mask_token
                 # would expose 10 of an 18-char password. The flag is kept so
                 # the command remains readable.
-                lambda m: f"{m.group('flag')}{m.group('q')}***{m.group('q')}",
+                _redact_argv_cred,
                 text,
             )
         text = outside_spans(text, aws_command_lines, lambda t: _redact_assignments(t, mask_nonreusable=file_read))
