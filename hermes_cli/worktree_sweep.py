@@ -26,6 +26,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
+from hermes_cli.process_identity import unreadable_same_uid
+
 logger = logging.getLogger("cli")
 
 _DEFAULTS = {"archive_dirty": True, "archive_max_file_mb": 50, "archive_retention_days": 30, "max_total_gb": 0}
@@ -97,7 +99,7 @@ def _proc_links(pid_dir: Path):
 
 def _linux_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[int]]:
     hits: dict[str, list[int]] = {}
-    sealed: set[int] = set()
+    sealed: set[tuple[int, str]] = set()  # (pid, root its cmdline names)
     for pid_dir in Path("/proc").iterdir():
         if not pid_dir.name.isdigit() or int(pid_dir.name) in exclude:
             continue
@@ -107,26 +109,43 @@ def _linux_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[int
                 target = os.readlink(link)
             except PermissionError:
                 # Sealed process (PR_SET_DUMPABLE=0): cwd/fd are root-owned.
-                # Conservatively: this pid may be working in any of the monitored roots.
-                sealed.add(pid)
-                break  # stop scanning links for this pid
+                # Conservatively treat it as live — but only where it can be
+                # tied to: it is OURS (same-uid), and its cmdline stays readable
+                # while cwd/fd deny, so the pid is attributed to the monitored
+                # roots its command line names. Without that tie the pid would
+                # have to be merged into every root, which keeps the sweep
+                # permanently skip-live on hosts with sealed kanban workers
+                # (measured: all 8 snapshot-prune regressions). A sealed pid
+                # whose cmdline names none of the roots cannot be distinguished
+                # from one sitting there with cwd alone — accepted residual
+                # risk, same as ~/ops/dsh-sandbox.py procs_using().
+                if unreadable_same_uid(pid):
+                    try:
+                        argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+                    except OSError:
+                        argv = []
+                    for root in roots:
+                        rb = root.encode()
+                        if any(t == rb or t.startswith(rb + b"/") for t in argv if t):
+                            sealed.add((pid, root))
+                break  # stop scanning links for this pid either way
             except OSError:
                 continue
             root = _inside(target.removesuffix(" (deleted)"), roots)
             if root is not None:
                 hits.setdefault(root, []).append(pid)
                 break
-    # Merge sealed pids into every root they might be monitoring.
+    # Merge sealed pids into the roots their cmdline tied them to.
     for root in roots:
-        for pid in sealed:
-            if pid not in hits.get(root, []):
+        for pid, sroot in sealed:
+            if sroot == root and pid not in hits.get(root, []):
                 hits.setdefault(root, []).append(pid)
     return hits
 
 
 def _psutil_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[int]]:
     hits: dict[str, list[int]] = {}
-    sealed_pids: set[int] = set()
+    sealed_pids: set[tuple[int, str]] = set()  # (pid, root its cmdline names)
     try:
         import psutil
     except ImportError:
@@ -138,17 +157,25 @@ def _psutil_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[in
             root = _inside(os.path.realpath(proc.cwd()), roots)
         except (psutil.AccessDenied, PermissionError):  # Sealed process: cwd() raises AccessDenied
             # Sealed process (PR_SET_DUMPABLE=0): cwd() raises AccessDenied.
-            # Conservatively: add to every root.
-            sealed_pids.add(proc.pid)
+            # Conservatively: count it — same-uid only, and attributed to the
+            # roots its readable cmdline names (see _linux_live_pids).
+            if unreadable_same_uid(int(proc.pid)):
+                try:
+                    argv = [t for t in proc.cmdline() if t]
+                except Exception:  # health: allow BLE001 -- cmdline can deny even on psutil paths
+                    argv = []
+                for root in roots:
+                    if any(t == root or t.startswith(root + os.sep) for t in argv):
+                        sealed_pids.add((proc.pid, root))
             continue
         except (psutil.Error, OSError):
             continue
         if root is not None:
             hits.setdefault(root, []).append(proc.pid)
-    # Merge sealed pids into every root they might be monitoring.
+    # Merge sealed pids into the roots their cmdline tied them to.
     for root in roots:
-        for pid in sealed_pids:
-            if pid not in hits.get(root, []):
+        for pid, sroot in sealed_pids:
+            if sroot == root and pid not in hits.get(root, []):
                 hits.setdefault(root, []).append(pid)
     return hits
 

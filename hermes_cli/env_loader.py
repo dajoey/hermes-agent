@@ -7,6 +7,7 @@ import io
 import itertools
 import logging
 import os
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -223,6 +224,12 @@ def hydrate_profile_secret_sources(hermes_home: str | os.PathLike) -> dict[str, 
     Fail-open / once-per-home like ``_apply_external_secret_sources``; never returns plaintext .env entries.
     The one fail-closed case is D32's: under the remote config backend, a source that supplies a
     protected name raises :class:`ConfigBackendUnavailable` and records nothing for the home."""
+    # Same seal gate as load_hermes_dotenv: the hydrate path is reached by processes
+    # whose only secret activity is this call (web-server profile bootstraps, runtime
+    # scopes, provisioners), possibly without a process-global dotenv load — and the
+    # gateway's own per-turn reload hydrates routed profiles and must stay readable.
+    # Idempotent: a process sealed by its entry point (managed worker) stays sealed.
+    _seal_unless_gateway()
     with _SECRET_SOURCE_CACHE_LOCK:
         return _hydrate_profile_secret_sources(Path(hermes_home))
 
@@ -956,22 +963,57 @@ def _seal_process() -> bool:
     return True
 
 
-def _is_gateway_root() -> bool:
-    """Return True when this process is the gateway systemd unit root itself.
+#: The systemd unit whose MainPID must keep its environment readable: its own
+#: environment holds none of the secret names, and ``~/ops/hermes-spawn-liveness.py``
+#: and ``~/ops/apikey-rotation/verify_rotation.py`` read its ``/proc/<pid>/environ``.
+_GATEWAY_UNIT = "hermes-gateway.service"
 
-    The gateway root is the process started by systemd's ``ExecStart``.
-    Only the gateway root has PID 1 as its direct parent.  Children (CLI
-    sessions, cron runs, pytest) have the gateway or another ancestor
-    in their chain.
+# MainPID cache for this process: None = not read yet, -1 = read and unavailable.
+_gateway_main_pid_cache: int | None = None
 
-    Returns False on non-Linux or when the parent chain cannot be walked.
+
+def _gateway_main_pid() -> int:
+    """The gateway unit's MainPID as systemd publishes it, read once per process.
+
+    ``-1`` when it cannot be determined (no systemd, unit absent, D-Bus down,
+    timeout): the caller must then fail closed and seal.
     """
-    try:
-        stat_line = Path("/proc/self/stat").read_text().split()
-        ppid = int(stat_line[3])  # field 4 = ppid
-    except (OSError, IndexError, ValueError):
-        return False
-    return ppid == 1
+    global _gateway_main_pid_cache
+    if _gateway_main_pid_cache is None:
+        try:
+            out = subprocess.run(
+                ["systemctl", "show", _GATEWAY_UNIT, "--property", "MainPID", "--value"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            pid = int(out.stdout.strip() or "0")
+            _gateway_main_pid_cache = pid if pid > 0 else -1
+        except Exception:
+            _gateway_main_pid_cache = -1
+    return _gateway_main_pid_cache
+
+
+def _is_gateway_root() -> bool:
+    """True only for the gateway systemd unit's MainPID itself.
+
+    Identified positively — the pid systemd publishes for
+    ``hermes-gateway.service`` — never by parentage: ``ppid == 1`` also matches
+    every daemonized/orphaned long-lived hermes process (``nohup``, ``setsid``,
+    double-fork after the parent shell exits), which hold secrets in their
+    environment and are exactly the processes the seal exists to cover. Gateway
+    CHILDREN (kanban workers, cron fires) share the unit's cgroup, so a cgroup
+    match would exempt precisely the population that must be sealed — the
+    workers are sealed by their own entry points, and the MainPID is the only
+    process whose environment is secret-free and read by the liveness/rotation
+    tooling. Unknown MainPID (no systemd, unit absent, timeout) -> False:
+    fail closed and seal.
+    """
+    return _gateway_main_pid() == os.getpid()
+
+
+def _seal_unless_gateway() -> None:
+    """Seal this process's /proc identity unless it is the gateway MainPID."""
+    if not _is_gateway_root():
+        _seal_process()
 
 
 def load_hermes_dotenv(
@@ -984,6 +1026,12 @@ def load_hermes_dotenv(
     """Load Hermes env files: ``~/.hermes/.env`` overrides stale shell exports; project ``.env`` is a dev
     fallback that only fills gaps when the user env exists (and overrides shell vars when it does not).
     *home_elsewhere* is a caller's answer to :func:`_home_runs_elsewhere` for the home; None asks."""
+    # Seal BEFORE anything is read into os.environ, and before both early returns below
+    # (the private-bootstrap worker return and the multiplex skip), so every process that
+    # runs this loader hides /proc/<pid>/{environ,fd,io,maps,auxv} from same-uid readers.
+    # Skipped only for the gateway MainPID — its own environment holds no secrets, and
+    # liveness/rotation scripts read /proc/<pid>/environ (see _is_gateway_root).
+    _seal_unless_gateway()
     from agent.safe_worker_policy import worker_config_snapshot
     from hermes_cli.terminal_notify import claim_osc7577_token
 
@@ -1115,13 +1163,6 @@ def load_hermes_dotenv(
     # cron standalone runs) call load_hermes_dotenv() repeatedly and used to flip the effective backend back
     # to the stale .env value mid-session (#29186, #67323).
     _reapply_terminal_config_bridge(home_path)
-
-    # Seal this process: hide /proc/<pid>/{environ,fd,io,maps,auxv} from same-uid readers.
-    # Skipped for the gateway systemd unit itself — its own environment holds no secrets,
-    # and liveness/rotation scripts read /proc/<pid>/environ.  Detected by walking the
-    # parent chain: only the gateway root has PID 1 in its ancestry.
-    if not _is_gateway_root():
-        _seal_process()
 
     return loaded
 

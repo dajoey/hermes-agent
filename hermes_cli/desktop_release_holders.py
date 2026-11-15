@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.process_identity import unreadable_same_uid
+
 # windows.ps1 parses this exact prefix out of the update output (one line per holder).
 HOLDER_LINE_PREFIX = "Desktop app folder held by: "
 
@@ -97,9 +99,16 @@ def find_release_cwd_holders(folder: Path) -> list[ReleaseHolder]:
     """Every other process whose working directory is ``folder`` (the app folder being renamed,
     e.g. ``release/win-unpacked``) or below it.
 
-    A process whose cwd cannot be read (another user's, PR_SET_DUMPABLE=0 sealed) is treated
-    as a holder — conservatively, because a sealed process may be actively working inside the
-    tree. Never raises.
+    A process whose cwd cannot be read is treated as a holder only when it is
+    same-uid (on Linux that is exactly the sealed case, ``PR_SET_DUMPABLE=0``:
+    the ``/proc/<pid>`` directory keeps the real uid while ``cwd`` denies) AND
+    its readable cmdline names the folder or something below it — a sealed pid
+    denies ``cwd``, so the cmdline is the only tie; counting every unreadable
+    same-uid pid as a holder of any folder kept the stage-and-swap promotion
+    blocked on hosts with sealed kanban workers. A sealed pid sitting in the
+    folder with cwd alone stays invisible — accepted residual risk. Another
+    user's unreadable process is skipped: it is not ours to name or wait for.
+    Never raises.
     """
     root = _release_root(folder)
     try:
@@ -124,7 +133,23 @@ def find_release_cwd_holders(folder: Path) -> list[ReleaseHolder]:
             ))
         except (PermissionError, psutil.AccessDenied):  # sealed process (PR_SET_DUMPABLE=0)
             # Sealed process: cwd() raises AccessDenied/PermissionError.
-            # Conservatively count it as a holder.
+            # Conservatively count it — but only when it is OURS (same-uid: a
+            # sealed same-uid process may be actively working inside the tree;
+            # another user's unreadable process is not something a desktop
+            # release may or must wait for) AND its readable cmdline names the
+            # folder — a sealed pid denies cwd, and counting every unreadable
+            # same-uid pid as a holder of any folder blocked the stage-and-swap
+            # promotion on hosts with sealed kanban workers. A sealed pid whose
+            # cmdline does not name the folder cannot be told apart from one
+            # sitting there with cwd alone — accepted residual risk.
+            if not unreadable_same_uid(int(proc.pid)):
+                continue
+            try:
+                argv = [t for t in proc.cmdline() if t]
+            except Exception:  # health: allow BLE001 -- cmdline may itself deny; fall back to rootless tie
+                argv = []
+            if not any(t == str(folder) or t.startswith(str(folder) + os.sep) for t in argv):
+                continue
             holders.append(ReleaseHolder(
                 pid=int(proc.pid), name="unknown (sealed)",
                 exe="", create_time=0.0,

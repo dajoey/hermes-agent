@@ -53,6 +53,31 @@ _JOB_HANDLE = None
 _LEDGER_LOCK = threading.Lock()
 
 
+def unreadable_same_uid(pid: int) -> bool:
+    """True when an unreadable ``/proc/<pid>`` belongs to this user (Linux).
+
+    A sealed (``PR_SET_DUMPABLE=0``) same-uid process keeps its ``/proc/<pid>``
+    *directory* owned by the real uid while the sensitive entries inside
+    (``environ``, ``cwd``, ``fd``, ``exe``) become root-owned, so the directory
+    owner separates a sealed same-uid process — which callers must count
+    conservatively, as a holder/occupant — from another user's unreadable
+    process, which is none of our tooling's business to block on (counting it
+    would name systemd/dockerd as holders of any folder and freeze releases and
+    sweeps forever). Measured 2026-11-15 on Linux 6.8 (jobunthree): sealed
+    same-uid dir owner = real uid, foreign dir owner = their uid.
+
+    Non-Linux: ``/proc`` does not exist and ``AccessDenied`` cannot be
+    attributed, so the conservative pre-filter answer (True) is kept. A vanished
+    pid is not a holder.
+    """
+    if not os.path.isdir("/proc"):
+        return True
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def install_id(project_root: Optional[Path] = None) -> str:
     """Stable 12-hex identifier for THIS install (derived from its path)."""
     if project_root is None:
