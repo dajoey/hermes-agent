@@ -175,7 +175,11 @@ def test_seal_does_not_survive_exec(tmp_path):
         f"pathlib.Path({str(marker)!r}).write_text('sealed')\n"
         "os.execv('/bin/sleep', ['sleep', '20'])\n"
     )
-    proc = subprocess.Popen([sys.executable, "-c", helper])
+    # Strip LD_PRELOAD so the helper inherits a clean env; otherwise this card's
+    # LD_PRELOAD=seal.so would seal the helper's child and make the test itself
+    # fail with PermissionError when it tries to read the child's environ.
+    clean_env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    proc = subprocess.Popen([sys.executable, "-c", helper], env=clean_env)
     try:
         assert _wait_for(marker.exists), "helper never reached its exec"
         assert _wait_for(lambda: Path(f"/proc/{proc.pid}/comm").read_text().strip() == "sleep")

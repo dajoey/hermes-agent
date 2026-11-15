@@ -37,7 +37,7 @@ _DUMPABLE_DISABLED = 0
 # Seal library for exec'd children: an LD_PRELOAD shared library whose constructor calls
 # ``prctl(PR_SET_DUMPABLE, 0)`` so that children the worker spawns are also sealed. The
 # library is compiled on first import if it doesn't already exist at the expected path.
-_SEAL_C_SOURCE = (Path(__file__).parent / "seal_child.c").resolve()
+_SEAL_C_SOURCE = (Path(__file__).parent / "seal" / "seal_child.c").resolve()
 _SEAL_DIR = (Path(__file__).parent / "seal").resolve()
 _SEAL_LIB = str(_SEAL_DIR / "seal.so")
 
