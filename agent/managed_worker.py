@@ -49,12 +49,19 @@ def _compile_seal_library() -> str | None:
     """Compile the seal_child.c shared library to ``_SEAL_LIB``.
 
     Returns the library path on success, ``None`` on failure (logged).
-    Called once per import; idempotent — skips if the library already exists.
+    Called once per import; idempotent — skips if the library exists and
+    is newer than the source.  ``seal_child.c`` is the authoritative
+    source; any change to it must be committed alongside the rebuilt
+    ``seal.so`` so a stale binary never ships silently.
     """
     if not sys.platform.startswith("linux"):
         return None
     if _SEAL_LIB and Path(_SEAL_LIB).is_file():
-        return _SEAL_LIB
+        # Rebuild only if source is newer — avoids unnecessary compiles
+        # on import but catches stale binaries when C source changes.
+        if (_SEAL_C_SOURCE.exists()
+                and Path(_SEAL_LIB).stat().st_mtime >= _SEAL_C_SOURCE.stat().st_mtime):
+            return _SEAL_LIB
     try:
         import shutil
         _SEAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -85,13 +92,20 @@ def seal_env(env: dict[str, str] | None = None) -> dict[str, str]:
     process spawned with this environment will automatically be re-sealed by
     the preloaded library's constructor before its ``main()`` runs.
     """
-    _seal_compiled.wait()
+    if not _seal_compiled.wait(timeout=60):
+        logger.warning(
+            "seal library compilation timed out after 60 s — children will not be sealed")
+        return env or os.environ.copy()
     if not _SEAL_LIB:
         return env or os.environ.copy()
     if not Path(_SEAL_LIB).is_file():
         return env or os.environ.copy()
     base = dict(env) if env is not None else os.environ.copy()
-    base["LD_PRELOAD"] = _SEAL_LIB
+    # Prepend rather than overwrite: if the caller already has LD_PRELOAD
+    # (e.g. from a wrapper), the seal library must run first so it can
+    # run its constructor before any other preloaded code.
+    existing = base.get("LD_PRELOAD", "")
+    base["LD_PRELOAD"] = (_SEAL_LIB + ":" + existing) if existing else _SEAL_LIB
     return base
 
 
