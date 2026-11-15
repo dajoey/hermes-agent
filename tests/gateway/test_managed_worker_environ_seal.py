@@ -229,6 +229,43 @@ def test_seal_survives_exec_when_ld_preload_set(tmp_path):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux")
+def test_worker_env_seals_the_launch_profile_child(tmp_path, monkeypatch):
+    """Regression for card t_a3c8cff3: _worker_env must return a sealed env for the
+    launch profile's own worker (not routed, not multiplexed).
+
+    The previous code returned None for this path, short-circuiting seal_env(env) so
+    the worker's exec'd children inherited the plain process env with secrets — readable
+    by any same-uid process.
+
+    This test mocks the routing/multiplex flags to the launch-profile scenario, calls
+    _worker_env, and asserts the result has LD_PRELOAD set to the seal library. Without
+    the seal_env() call in _worker_env, this test goes red (returns None).
+    """
+    import gateway.session_managed_worker as smw
+    from agent.managed_worker import _SEAL_LIB
+
+    # Simulate the launch profile's own worker: not routed, not multiplexed.
+    # These functions are imported inside _worker_env at runtime, so we patch their
+    # source modules (not the smw module) so the runtime import picks up the mock.
+    monkeypatch.setattr(
+        "tools.environments.local._is_routed_home", lambda home: False)
+    monkeypatch.setattr(
+        "agent.secret_scope.is_multiplex_active", lambda: False)
+
+    # Minimal authority with just the profile_id
+    authority = types.SimpleNamespace(profile_id="/home/dajoey/.hermes")
+
+    env = smw._worker_env(authority)
+
+    # Must be a dict with LD_PRELOAD — not None
+    assert env is not None, "launch-profile worker env must be sealed (was None — seal_env not called)"
+    assert isinstance(env, dict), f"env must be dict, got {type(env).__name__}"
+    assert env.get("LD_PRELOAD") == _SEAL_LIB, (
+        f"LD_PRELOAD must point to seal.so, got {env.get('LD_PRELOAD')!r}"
+    )
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux")
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any environ; nothing to assert")
 def test_run_inspect_keeps_its_stats_when_fd_count_is_unreadable(sealed_worker, monkeypatch):
     """The board's run inspector reads psutil stats off the worker pid. A sealed worker hides

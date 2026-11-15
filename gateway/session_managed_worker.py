@@ -420,7 +420,11 @@ def _worker_env(authority):
     secrets over a scrubbed base, never the launch profile's process environment (the same
     rule MCP stdio children and shell hooks follow) — except for the launch profile's own
     worker, whose scope legitimately includes its frozen launch env. Single-profile gateways
-    inherit the process env byte-for-byte, exactly as before."""
+    inherit the process env byte-for-byte, exactly as before.
+
+    The env is always sealed (``prctl(PR_SET_DUMPABLE, 0)`` via ``LD_PRELOAD`` in any
+    exec'd child) so the exec'd child's environ is not readable — this covers the launch
+    profile's own worker, whose previous ``return None`` short-circuited the seal."""
     from pathlib import Path
     from agent.secret_scope import is_multiplex_active
     from tools.environments.local import _is_routed_home
@@ -431,7 +435,10 @@ def _worker_env(authority):
     # another profile must never inherit the launch environ even when that flag reads False.
     routed = _is_routed_home(home)
     if not routed and not is_multiplex_active():
-        return None
+        # The launch profile's own worker: it inherits the process env and carries the same
+        # secrets. Seal it so exec'd children are also closed to /proc reads.
+        from agent.managed_worker import seal_env
+        return seal_env(os.environ.copy())
     from agent.secret_scope import build_profile_secret_scope
     from tools.environments.local import _scrub_credentials, build_subprocess_env, strip_launch_profile_env
     # The scrub removes credentials, not settings: the launch profile's TERMINAL_* policy and
