@@ -86,6 +86,72 @@ def test_block_loop_detected_event_emitted(kanban_home: Path) -> None:
         assert payload.get("kind") == "capability"
 
 
+def test_timed_wait_blocks_never_trip_breaker(kanban_home: Path) -> None:
+    """Three consecutive untyped ``SCHEDULED_UNTIL=`` blocks (the PARK/WATCH
+    protocol loop, each woken like hermes-board-wake does) stay parked
+    ``blocked`` — a timed wait is deliberate parking, never a loop
+    recurrence (#t_11618e33)."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        for wake in range(3):
+            assert kb.block_task(
+                conn, tid, reason=f"SCHEDULED_UNTIL=2026-11-20T0{wake}:00:00-05:00 PARK {wake + 1}/12")
+            parked = kb.get_task(conn, tid)
+            assert parked.status == "blocked"
+            assert parked.block_kind == kb.TIMED_WAIT_BLOCK_KIND
+            assert parked.block_recurrences == 0
+            blocked = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"][-1].payload
+            # The wake script only treats a blocked card as a timed wait when
+            # the payload kind is falsy and the reason carries the prefix.
+            assert blocked["kind"] is None
+            assert blocked["reason"].startswith(kb.TIMED_WAIT_REASON_PREFIX)
+            assert blocked["scheduled_wait"] is True
+            assert kb.unblock_task(conn, tid)          # the wake
+            _make_running_again(conn, tid)             # worker resumes, parks again
+        assert not [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"]
+        assert kb.get_task(conn, tid).status != "triage"
+
+
+def test_untyped_loop_without_timed_wait_prefix_still_escalates(kanban_home: Path) -> None:
+    """The anti-thrash guard is untouched for genuine untyped loops: the
+    second same-cause untyped re-block routes to ``triage``."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="stuck on x")
+        assert kb.get_task(conn, tid).block_recurrences == 1
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        assert kb.block_task(conn, tid, reason="still stuck on x")
+        parked = kb.get_task(conn, tid)
+        assert parked.status == "triage"
+        loop = [e for e in kb.list_events(conn, tid) if e.kind == "block_loop_detected"][-1].payload
+        assert loop["recurrences"] == kb.BLOCK_RECURRENCE_LIMIT
+        assert loop["kind"] is None
+
+
+def test_timed_wait_gives_a_genuine_loop_a_fresh_count(kanban_home: Path) -> None:
+    """A completed wake cycle between two genuine untyped blocks is forward
+    progress: the timed wait parks under ``scheduled``, so the next genuine
+    block starts a fresh count — and a loop that thrashes again still
+    reaches ``triage`` on its second same-kind block."""
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="stuck on x")        # genuine, rec 1
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        assert kb.block_task(conn, tid, reason="SCHEDULED_UNTIL=2026-11-20T09:00:00-05:00 PARK 2/12")
+        assert kb.get_task(conn, tid).block_recurrences == 1        # carried, not incremented
+        assert kb.unblock_task(conn, tid)                           # the wake
+        _make_running_again(conn, tid)
+        assert kb.block_task(conn, tid, reason="stuck on y")        # fresh count
+        assert kb.get_task(conn, tid).block_recurrences == 1
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.unblock_task(conn, tid)
+        _make_running_again(conn, tid)
+        assert kb.block_task(conn, tid, reason="still stuck on y")  # rec 2 -> triage
+        assert kb.get_task(conn, tid).status == "triage"
+
+
 # ---------------------------------------------------------------------------
 # Dependency routing
 # ---------------------------------------------------------------------------

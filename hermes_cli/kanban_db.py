@@ -113,6 +113,16 @@ VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
 BLOCK_RECURRENCE_LIMIT = 2
+
+# A block reason starting with this prefix is a timed wait (PARK/WATCH
+# protocol): the wake script (~/ops/hermes-board-wake.py) unblocks the card
+# once the encoded time passes. Timed waits are exempt from the loop breaker
+# (see :func:`_route_block`); the prefix must match the wake script's scan.
+TIMED_WAIT_REASON_PREFIX = "SCHEDULED_UNTIL="
+# Synthetic block_kind a timed wait parks under: never a valid incoming kind,
+# so it can neither inherit nor seed a same-kind recurrence count.
+TIMED_WAIT_BLOCK_KIND = "scheduled"
+
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 
 
@@ -3402,7 +3412,10 @@ def _route_block(
     ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
     as something to "unblock". Callers that pass ``dependency`` with no
     incomplete parent are re-kinded to ``needs_input`` before this runs
-    (see :func:`block_task`). Every other kind counts unblock-loop
+    (see :func:`block_task`). A timed wait (a reason starting with
+    ``TIMED_WAIT_REASON_PREFIX``) is deliberate parking, not a loop
+    recurrence: it never counts toward the breaker and parks under the
+    synthetic ``TIMED_WAIT_BLOCK_KIND``. Every other kind counts unblock-loop
     recurrences: block_task only fires from running/ready (AFTER an unblock
     returned the task to the pool), so a stored ``block_kind`` equal to the
     incoming one means blocked -> unblocked -> re-block for the same cause
@@ -3410,10 +3423,20 @@ def _route_block(
     ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
+    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
+    if str(reason or "").startswith(TIMED_WAIT_REASON_PREFIX):
+        # Timed wait (PARK/WATCH): the reason carries the wake time and the
+        # wake script unblocks the card when it passes, so this never counts
+        # toward ``BLOCK_RECURRENCE_LIMIT``; ``prev_recurrences`` is carried
+        # through untouched. The payload keeps the incoming (usually
+        # un-typed) ``kind``: the wake script only treats a *blocked* card
+        # as a timed wait when that payload kind is falsy and the reason
+        # carries this prefix. #t_11618e33
+        payload["scheduled_wait"] = True
+        return "blocked", "blocked", set_sql, (TIMED_WAIT_BLOCK_KIND, prev_recurrences), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
-    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
     payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT

@@ -175,7 +175,9 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "no agent can do), or 'transient' (a flaky failure that may clear). "
         "``reason`` is shown to the human on the board. If a task keeps "
         "getting unblocked and re-blocked for the same reason, it is "
-        "auto-escalated to triage. Use for genuine blockers only — don't "
+        "auto-escalated to triage — except a timed wait, whose reason starts "
+        "with ``SCHEDULED_UNTIL=``: that is deliberate parking, never "
+        "counted toward the escalation. Use for genuine blockers only — don't "
         "block on things you can resolve yourself."
     ),
     {
