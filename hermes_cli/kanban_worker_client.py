@@ -142,6 +142,11 @@ async def _receipt(client, claim):
 
 
 def main():
+    # First act: this process carries the profile's secrets for the whole card, and every other
+    # process of this uid — including an ordinary-class (wrapped) shell — can otherwise read them
+    # straight out of /proc/<pid>/environ. See agent.managed_worker.seal_own_environ.
+    from agent.managed_worker import seal_own_environ
+    seal_own_environ()
     # The dead-worker sweep books this process's exit from the trailer in its log (it never
     # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER

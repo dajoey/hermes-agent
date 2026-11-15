@@ -24,6 +24,45 @@ import time
 
 logger = logging.getLogger(__name__)
 
+# ``prctl(PR_SET_DUMPABLE, 0)``: the kernel then makes this task's ``mm`` non-dumpable, so
+# ``/proc/<pid>/{environ,io,auxv,maps,smaps,fd,root,ns/*}`` go root-owned and a reader with the
+# same uid gets EACCES. ``stat``, ``statm``, ``status``, ``cmdline``, ``cgroup``, ``comm``,
+# ``wchan`` and signals are untouched, which is what the owner's polls, the dashboards and
+# ``kill -0`` use. Linux-only and never fatal: a worker that cannot be sealed still serves its
+# turn, and the failure is logged instead of passing silently.
+PR_SET_DUMPABLE = 4  # <linux/prctl.h>
+_DUMPABLE_DISABLED = 0
+
+
+def seal_own_environ() -> bool:
+    """Hide this worker's environment from every other process of the same uid.
+
+    The card-workers of one host run as one uid, so ``/proc/<pid>/environ`` of one worker is
+    readable by any other worker's shell — including an ordinary-class (wrapped) shell, whose
+    whole purpose is not to reach another class's credentials. The fence cannot close this for
+    the ``background`` family, where the owner polls the child from separate invocations and so
+    the child must stay in the host PID namespace (card t_4f912281, runbook §F6). This is the
+    worker-side half of that: called before the worker's first observable act, so the bootstrap
+    frame and the secrets it leads to are never exposed.
+
+    Returns True when the seal is in place. ``execve`` resets dumpable, so this covers the
+    worker process and anything it forks **without** exec, not the shells it execs.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(PR_SET_DUMPABLE, _DUMPABLE_DISABLED, 0, 0, 0) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno))
+    except Exception as exc:  # noqa: BLE001 — hardening must never take the worker down
+        logger.error("environ seal failed (%s: %s); /proc/%d/environ stays readable by same-uid processes",
+                     type(exc).__name__, exc, os.getpid())
+        return False
+    return True
+
+
 MAX_FRAME = 4 * 1024 * 1024
 BOOTSTRAP_FIELDS = {'version', 'home', 'scope', 'policy', 'api_key', 'text', 'route', 'user_id', 'chat_id',
                     'turn_author', 'safe_mode', 'ignore_user_config'}
@@ -534,6 +573,7 @@ def hello():
 
 
 def main():
+    seal_own_environ()  # first: nothing this process has read from its environment is exposed
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     # This process's own stderr only, never the channel. The owner drains it into the profile's

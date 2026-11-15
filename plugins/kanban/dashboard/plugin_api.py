@@ -962,6 +962,11 @@ def inspect_run_endpoint(run_id: int, board: Optional[str] = _BOARD_Q):
             num_fds = proc.num_fds()
         except AttributeError:  # POSIX-only
             num_fds = None
+        except _psutil.AccessDenied:
+            # A same-uid worker that sealed its environment (agent.managed_worker.seal_own_environ)
+            # hides fd/ from every other process; report the stats that stay readable instead of
+            # degrading this whole view to "access denied".
+            num_fds = None
         mem = info.get("memory_info")
         return {
             "run_id": run_id, "alive": True, "pid": pid,
