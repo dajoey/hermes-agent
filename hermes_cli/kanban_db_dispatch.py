@@ -1177,7 +1177,7 @@ def _find_oom_kill_evidence(unit_name: str, reaped_at: float, *, timeout: float 
         since_ts = int(max(0, reaped_at - _OOM_KILL_EVIDENCE_LOOKBACK_SECONDS))
         proc = subprocess.run(
             ["journalctl", "-k", "--since", f"@{since_ts}", "-o", "cat", "--no-pager"],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, timeout=timeout, check=False,
         )
         if proc.returncode != 0:
             return None
@@ -1307,6 +1307,21 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     return sweep
 
 
+_INTERRUPT_SIGNALS = (int(signal.SIGINT), int(signal.SIGTERM))
+
+
+def _interrupted_exit(dead: _DeadWorker) -> bool:
+    """True when the worker was stopped from outside (SIGINT/SIGTERM, or the shell-style
+    ``128 + signal`` exit a handled one leaves). Booked as one ordinary failure, never as a
+    systemic same-error crash: the systemic shortcut trips sticky at the first failure, which
+    parked every card in flight whenever the gateway was stopped under three or more workers."""
+    if dead.code is None:
+        return False
+    if dead.kind == "signaled":
+        return int(dead.code) in _INTERRUPT_SIGNALS
+    return dead.kind == "nonzero_exit" and int(dead.code) in tuple(128 + s for s in _INTERRUPT_SIGNALS)
+
+
 def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
     """Count each crash against the breaker; returns the task ids it tripped.
 
@@ -1319,6 +1334,10 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
+        if _interrupted_exit(dead):
+            # A stop delivered to every worker in flight (a gateway stop) produces identical
+            # exits in one tick; that is not evidence of a broken environment.
+            continue
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:

@@ -306,3 +306,46 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+# --- a stop that interrupts several workers at once is not a systemic fault ----------------
+
+def _exit_with(board, tid: str, code: int) -> None:
+    """Record the authority's exit code for the card's current run, as the owner does."""
+    row = board.state(tid)
+    board.event(tid, row["current_run_id"], "worker_result",
+                {"pid": row["worker_pid"], "claim_lock": row["claim_lock"], "exit_code": code,
+                 "last_output": "Operation interrupted: waiting for model response"}, NOW - 5)
+    board.conn.commit()
+
+
+@pytest.mark.parametrize("code", [130, 143])
+def test_workers_interrupted_together_are_retried_not_given_up_on(board, code):
+    """A gateway stop SIGINTs/SIGTERMs every worker in flight: identical exits in one tick.
+
+    That is an external stop, not a broken environment, so the systemic shortcut (trip at the
+    first failure, sticky) must not fire: each card is booked one ordinary failure and goes
+    back to ``ready``.
+    """
+    tids = [f"t_int{i}" for i in range(3)]
+    for tid in tids:
+        board.running(tid, claim_expires_in=900, heartbeat_age=30)
+        _exit_with(board, tid, code)
+    board.tick()
+    for tid in tids:
+        row = board.state(tid)
+        kinds = [r["kind"] for r in board.conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+        assert "gave_up" not in kinds
+        assert row["status"] == "ready"
+        assert row["consecutive_failures"] == 1
+
+
+def test_three_identical_real_crashes_in_one_tick_still_trip_at_once(board):
+    """The systemic shortcut itself stays: the same non-interrupt exit from three workers."""
+    tids = [f"t_sys{i}" for i in range(3)]
+    for tid in tids:
+        board.running(tid, claim_expires_in=900, heartbeat_age=30)
+        _exit_with(board, tid, 1)
+    board.tick()
+    assert [board.state(t)["status"] for t in tids] == ["blocked"] * 3
