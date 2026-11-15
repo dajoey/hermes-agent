@@ -49,6 +49,11 @@ def _read_environ_names(pid: int) -> list[str]:
     return [part.split(b"=", 1)[0].decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
 
 
+def _read_environ(pid: int) -> bytes:
+    """Read raw environ bytes — used only to assert it raises PermissionError when sealed."""
+    return Path(f"/proc/{pid}/environ").read_bytes()
+
+
 @pytest.fixture()
 def sealed_worker():
     """A real worker process, spawned through its real entry point and left blocking on its
@@ -176,6 +181,46 @@ def test_seal_does_not_survive_exec(tmp_path):
         assert _wait_for(lambda: Path(f"/proc/{proc.pid}/comm").read_text().strip() == "sleep")
         # readable again after the exec: this is the limit, pinned so nobody overclaims
         assert isinstance(_read_environ_names(proc.pid), list)
+    finally:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any environ; nothing to assert")
+def test_seal_survives_exec_when_ld_preload_set(tmp_path):
+    """When the sealed worker spawns a child with LD_PRELOAD set to the seal library,
+    the child is also sealed (environ is EACCES), even after execve resets the dumpable flag.
+
+    This closes the documented limit in test_seal_does_not_survive_exec: the library's
+    constructor runs before the child's main() and calls prctl(PR_SET_DUMPABLE, 0).
+    """
+    from agent.managed_worker import _SEAL_LIB
+
+    marker = tmp_path / "sealed_child"
+
+    # Helper: seal its own environ, write marker, then exec into sleep
+    helper = (
+        "import ctypes, os, sys, time, pathlib, signal, stat\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        f"os.environ['LD_PRELOAD'] = {_SEAL_LIB!r}\n"
+        "import agent.managed_worker as m\n"
+        "assert m.seal_own_environ(), 'worker itself must be sealed first'\n"
+        f"pathlib.Path({str(marker)!r}).write_text('sealed')\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "os.execv('/bin/sleep', ['sleep', '20'])\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", helper])
+    try:
+        assert _wait_for(marker.exists), "helper never reached its exec"
+        # Child is sealed even after exec: environ must be EACCES
+        with pytest.raises(PermissionError):
+            _read_environ(proc.pid)
+        # But status is still readable (polling still works)
+        comm = Path(f"/proc/{proc.pid}/comm").read_text().strip()
+        assert comm == "sleep", f"expected 'sleep', got {comm!r}"
     finally:
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.kill()

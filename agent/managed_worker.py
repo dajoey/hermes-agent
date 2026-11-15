@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 from pathlib import Path
 import sys
 import threading
@@ -32,6 +33,75 @@ logger = logging.getLogger(__name__)
 # turn, and the failure is logged instead of passing silently.
 PR_SET_DUMPABLE = 4  # <linux/prctl.h>
 _DUMPABLE_DISABLED = 0
+
+# Seal library for exec'd children: an LD_PRELOAD shared library whose constructor calls
+# ``prctl(PR_SET_DUMPABLE, 0)`` so that children the worker spawns are also sealed. The
+# library is compiled on first import if it doesn't already exist at the expected path.
+_SEAL_C_SOURCE = (Path(__file__).parent / "seal_child.c").resolve()
+_SEAL_DIR = (Path(__file__).parent / "seal").resolve()
+_SEAL_LIB = str(_SEAL_DIR / "seal.so")
+
+# Thread-local flag to ensure the seal library is compiled exactly once.
+_seal_compiled = threading.Event()
+
+
+def _compile_seal_library() -> str | None:
+    """Compile the seal_child.c shared library to ``_SEAL_LIB``.
+
+    Returns the library path on success, ``None`` on failure (logged).
+    Called once per import; idempotent — skips if the library already exists.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    if _SEAL_LIB and Path(_SEAL_LIB).is_file():
+        return _SEAL_LIB
+    try:
+        import shutil
+        _SEAL_DIR.mkdir(parents=True, exist_ok=True)
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc is None:
+            logger.warning("seal library: no C compiler found; children will not be sealed")
+            return None
+        result = subprocess.run(
+            [cc, "-shared", "-fPIC", "-o", _SEAL_LIB, str(_SEAL_C_SOURCE)],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            logger.warning("seal library compile failed: %s", result.stderr.strip())
+            return None
+        return _SEAL_LIB
+    except Exception as exc:
+        logger.warning("seal library compilation failed (%s: %s); children not sealed", type(exc).__name__, exc)
+        return None
+
+
+def seal_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an environment dict with ``LD_PRELOAD`` set to the seal library.
+
+    If *env* is ``None``, the current process environment is used as a base.
+    The seal library is compiled on first call if it doesn't already exist.
+
+    This is intended for the child environment of a managed worker: any child
+    process spawned with this environment will automatically be re-sealed by
+    the preloaded library's constructor before its ``main()`` runs.
+    """
+    _seal_compiled.wait()
+    if not _SEAL_LIB:
+        return env or os.environ.copy()
+    if not Path(_SEAL_LIB).is_file():
+        return env or os.environ.copy()
+    base = dict(env) if env is not None else os.environ.copy()
+    base["LD_PRELOAD"] = _SEAL_LIB
+    return base
+
+
+# Compile once at import time (the event is set in a background thread).
+def _seed_seal():
+    _compile_seal_library()
+    _seal_compiled.set()
+
+import threading
+threading.Thread(target=_seed_seal, daemon=True, name="seal-compile").start()
 
 
 def seal_own_environ() -> bool:
@@ -56,7 +126,7 @@ def seal_own_environ() -> bool:
         if libc.prctl(PR_SET_DUMPABLE, _DUMPABLE_DISABLED, 0, 0, 0) != 0:
             errno = ctypes.get_errno()
             raise OSError(errno, os.strerror(errno))
-    except Exception as exc:  # noqa: BLE001 — hardening must never take the worker down
+    except Exception as exc:
         logger.error("environ seal failed (%s: %s); /proc/%d/environ stays readable by same-uid processes",
                      type(exc).__name__, exc, os.getpid())
         return False

@@ -450,6 +450,11 @@ def _worker_env(authority):
     env['HERMES_HOME'] = str(home)
     from hermes_constants import apply_subprocess_home_env
     apply_subprocess_home_env(env)
+    # Seal children: any child the worker spawns will inherit LD_PRELOAD, which triggers
+    # the seal_child.so constructor (prctl(PR_SET_DUMPABLE, 0)) before the child's main().
+    # This closes the exec gap where the worker's sealed environ would leak to a child.
+    from agent.managed_worker import seal_env
+    env = seal_env(env)
     return env
 
 
