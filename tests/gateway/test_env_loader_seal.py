@@ -9,14 +9,18 @@ gateway MainPID and must be sealed.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import signal
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
 import pytest
+
+from hermes_cli.resource_limits import glibc_malloc
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent  # hermes-agent root
 
@@ -257,3 +261,80 @@ def test_hydrate_profile_secret_sources_seals_too(tmp_path):
     )
     assert out.returncode == 0, f"helper failed: {out.stderr}"
     assert out.stdout.strip() == "0", f"expected non-dumpable (0), got {out.stdout.strip()}"
+
+
+_ARENA_ORDER_CHILD = textwrap.dedent("""\
+    import ctypes, json, os, sys
+    sys.path.insert(0, sys.argv[2])
+    # Seat independence: kanban worker seats are sealed via LD_PRELOAD heredity and
+    # dumpable=0 survives exec — reset the bit so the child starts unsealed like a
+    # user-launched process (the snapshot under test must see a readable environ).
+    ctypes.CDLL(None, use_errno=True).prctl(4, 1, 0, 0, 0)  # PR_SET_DUMPABLE -> 1
+    from hermes_cli import env_loader, resource_limits
+
+    env_loader._gateway_main_pid_cache = os.getpid() if sys.argv[1] == "gateway" else 1
+    # The REAL main.py order: load_hermes_dotenv() seals at its top before
+    # apply_malloc_arena_max() runs for serve/dashboard/gateway.
+    env_loader._seal_unless_gateway()
+    sealed = ctypes.CDLL(None, use_errno=True).prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE
+
+    # Profile-.env shape (the case the review pinned): the arena setting exists ONLY in
+    # os.environ — loaded by the dotenv pass AFTER the seal — never in the exec env.
+    os.environ["MALLOC_ARENA_MAX"] = "4"
+    applied = resource_limits.apply_malloc_arena_max({"runtime": {"malloc_arena_max": 2}})
+    launch_env = resource_limits._launch_environ()
+    print(json.dumps({
+        "applied": applied, "sealed": sealed,
+        "launch_env_readable": launch_env is not None,
+        "launch_env_has_arena": launch_env is not None and "MALLOC_ARENA_MAX" in launch_env,
+    }))
+""")
+
+
+def _arena_child_env() -> dict:
+    env = _helper_env()
+    env.pop("MALLOC_ARENA_MAX", None)
+    env.pop("GLIBC_TUNABLES", None)
+    return env
+
+
+def _run_arena_child(mode: str) -> dict:
+    out = subprocess.run(
+        [sys.executable, "-c", _ARENA_ORDER_CHILD, mode, str(REPO_ROOT)],
+        check=False, cwd=str(REPO_ROOT), capture_output=True, text=True,
+        env=_arena_child_env(), timeout=120,
+    )
+    assert out.returncode == 0, f"child failed: {out.stderr[-3000:]}"
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux")
+@pytest.mark.skipif(glibc_malloc() is None,
+                    reason="arena caps are glibc malloc behaviour (not musl)")
+def test_sealed_startup_still_applies_arena_cap_from_profile_env():
+    """Seal-first-then-cap (the real main.py order) still applies the operator's cap.
+
+    Regression for the round-2 blocking finding: sealing makes /proc/self/environ
+    unreadable to the process itself, which made _launch_environ() return None and
+    apply_malloc_arena_max() take the "glibc already applied it" branch — silently
+    skipping the cap whenever MALLOC_ARENA_MAX/GLIBC_TUNABLES comes from the profile
+    .env. The seal now snapshots the exec-time environ BEFORE the prctl, so the
+    cap-vs-launched comparison still works after the seal.
+    """
+    result = _run_arena_child("cli")
+    assert result["sealed"] == 0, f"child should be sealed, got {result}"
+    assert result["launch_env_readable"] is True, "snapshot must keep the exec env readable"
+    assert result["launch_env_has_arena"] is False, "exec env must NOT hold the profile-.env key"
+    # The pinned behaviour: applied is True here, and False only when the value is
+    # genuinely in the exec-time environment (test_exported_malloc_arena_max_wins_over_config).
+    assert result["applied"] is True, f"arena cap lost under the seal: {result}"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_DUMPABLE is Linux")
+@pytest.mark.skipif(glibc_malloc() is None,
+                    reason="arena caps are glibc malloc behaviour (not musl)")
+def test_gateway_mainpid_startup_applies_arena_cap_unsealed():
+    """Control: the gateway MainPID (exempt from the seal) still applies the cap."""
+    result = _run_arena_child("gateway")
+    assert result["sealed"] == 1, f"gateway child must stay unsealed, got {result}"
+    assert result["applied"] is True, f"arena cap lost on the unsealed path: {result}"

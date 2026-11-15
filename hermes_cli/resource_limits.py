@@ -111,14 +111,49 @@ def _launch_environ() -> dict[str, str] | None:
     """The environment this process was exec'd with (what glibc read at startup), or ``None``.
 
     ``/proc/self/environ`` keeps the exec-time block; ``os.environ`` also holds values Hermes loaded
-    later from the profile ``.env``, which glibc never saw.
+    later from the profile ``.env``, which glibc never saw. A sealed process cannot reopen
+    ``/proc/self/environ`` (``PR_SET_DUMPABLE, 0`` denies it to the process itself), so the env-loader
+    seal snapshots the block *before* the prctl (``snapshot_launch_environ``); that snapshot is served
+    here when present. Without a snapshot the live read runs as before, and an unreadable environ is
+    ``None`` (caller assumes glibc already applied the current setting).
     """
+    if _LAUNCH_ENVIRON_SNAPSHOT is not None:
+        return _LAUNCH_ENVIRON_SNAPSHOT
     try:
         raw = open("/proc/self/environ", "rb").read()
     except OSError:
         return None
     entries = (os.fsdecode(entry).partition("=") for entry in raw.split(b"\0") if entry)
     return {name: value for name, sep, value in entries if sep}
+
+
+#: Exec-time environment captured before the seal (``snapshot_launch_environ``), or ``None``
+#: when no snapshot was taken (unsealed process: ``_launch_environ`` reads /proc live).
+_LAUNCH_ENVIRON_SNAPSHOT: dict[str, str] | None = None
+
+
+def snapshot_launch_environ() -> bool:
+    """Snapshot this process's exec-time environment once, before a possible seal.
+
+    ``prctl(PR_SET_DUMPABLE, 0)`` makes ``/proc/self/environ`` unreadable — including to
+    this process itself — so after the env-loader seal,
+    ``resource_limits.apply_malloc_arena_max()`` could no longer tell what glibc actually
+    read at exec (operator-exported cap, which wins) from a value only in ``os.environ``
+    (loaded from the profile ``.env`` after exec, applied by Hermes). The seal helper calls
+    this BEFORE the prctl; ``_launch_environ()`` prefers the snapshot. Idempotent: the first
+    successful read wins. Unreadable (non-Linux, already sealed by an earlier mechanism) →
+    not stored, so ``_launch_environ()`` keeps its live-read / ``None`` semantics. Never raises.
+    """
+    global _LAUNCH_ENVIRON_SNAPSHOT
+    if _LAUNCH_ENVIRON_SNAPSHOT is not None:
+        return True
+    try:
+        raw = open("/proc/self/environ", "rb").read()
+    except OSError:
+        return False
+    entries = (os.fsdecode(entry).partition("=") for entry in raw.split(b"\0") if entry)
+    _LAUNCH_ENVIRON_SNAPSHOT = {name: value for name, sep, value in entries if sep}
+    return True
 
 
 def _positive_c_int(value: str) -> int | None:
@@ -184,4 +219,5 @@ def server_process_argv(argv: list[str]) -> bool:
 
 __all__ = [
     "DEFAULT_MALLOC_ARENA_MAX", "DEFAULT_NOFILE_SOFT_LIMIT", "apply_malloc_arena_max",
-    "apply_nofile_soft_limit", "configured_nofile_soft_limit", "glibc_malloc", "server_process_argv"]
+    "apply_nofile_soft_limit", "configured_nofile_soft_limit", "glibc_malloc", "server_process_argv",
+    "snapshot_launch_environ"]

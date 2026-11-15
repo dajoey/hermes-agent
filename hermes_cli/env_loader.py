@@ -1011,7 +1011,19 @@ def _is_gateway_root() -> bool:
 
 
 def _seal_unless_gateway() -> None:
-    """Seal this process's /proc identity unless it is the gateway MainPID."""
+    """Seal this process's /proc identity unless it is the gateway MainPID.
+
+    The exec-time environment is snapshotted BEFORE the prctl: sealing makes
+    ``/proc/self/environ`` unreadable even to this process, and
+    ``resource_limits.apply_malloc_arena_max()`` — which runs after this seal on the
+    serve/dashboard/gateway path (``main.py``) — still needs to know what glibc read at
+    exec so the operator's arena cap is neither skipped (exported-and-applied case) nor
+    double-guessed. Snapshot failure (non-Linux, pre-sealed) changes nothing: the live
+    read's ``None``-on-EACCES semantics are unchanged.
+    """
+    from hermes_cli.resource_limits import snapshot_launch_environ
+
+    snapshot_launch_environ()
     if not _is_gateway_root():
         _seal_process()
 
