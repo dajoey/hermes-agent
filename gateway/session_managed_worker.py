@@ -420,7 +420,7 @@ def _worker_env(authority):
     secrets over a scrubbed base, never the launch profile's process environment (the same
     rule MCP stdio children and shell hooks follow) — except for the launch profile's own
     worker, whose scope legitimately includes its frozen launch env. Single-profile gateways
-    inherit the process env byte-for-byte, exactly as before.
+    inherit the process env, sealed with ``LD_PRELOAD`` (card t_a3c8cff3).
 
     The env is always sealed (``prctl(PR_SET_DUMPABLE, 0)`` via ``LD_PRELOAD`` in any
     exec'd child) so the exec'd child's environ is not readable — this covers the launch

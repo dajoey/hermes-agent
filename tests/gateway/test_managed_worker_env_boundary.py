@@ -31,7 +31,13 @@ def test_secondary_profile_worker_gets_no_launch_credentials(tmp_path, monkeypat
     assert env is not None and env["OPENROUTER_API_KEY"] == "SEC-or"
     assert sorted(k for k, v in env.items() if "LAUNCH" in str(v)) == []
     if not multiplex:
-        assert own is None  # single-profile: the launch profile's own worker inherits byte-for-byte
+        # single-profile: the launch profile's own worker inherits the process env plus seal;
+        # the seal_env() call injects LD_PRELOAD so exec'd children are also closed to /proc reads.
+        # (Previously returned None, short-circuiting the seal.)
+        assert own is not None
+        assert "LD_PRELOAD" in own
+        from agent.managed_worker import _SEAL_LIB
+        assert own["LD_PRELOAD"] == _SEAL_LIB
 
 
 def test_launch_profile_worker_keeps_env_only_tool_credentials_under_multiplex(tmp_path, monkeypatch):
