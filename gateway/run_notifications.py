@@ -25,12 +25,21 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
+from gateway import send_origin
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+def _notice_label(failure_fmt: str) -> str:
+    """The sender name a home-channel notice logs under: the first three words of its failure format,
+    lowercased and joined with ``-`` (e.g. ``Auto-prune prompt failed for %s:%s: %s`` ->
+    ``auto-prune-prompt-failed``). ``gateway.send_origin`` carries it to the Telegram send count."""
+    words = str(failure_fmt or "").split()[:3]
+    return "-".join(words).lower() or "notice"
 
 
 def _served_notice_target_key(profile: Optional[str], platform_value: str, chat_id, thread_id) -> tuple:
@@ -467,26 +476,27 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _send_home_channel_message(self, platform, home, transport, message: str, failure_fmt: str) -> bool:
         """Best-effort send to one home channel; True on success, failures logged with ``failure_fmt``."""
         from gateway.run import _non_conversational_metadata
-        try:
-            metadata = self._thread_metadata_for_target(platform, home.chat_id, home.thread_id, adapter=transport.adapter)
-            if transport.is_relay:
-                metadata = dict(metadata or {})
-                if home.user_id:
-                    metadata["user_id"] = home.user_id
-                if home.scope_id:
-                    metadata["scope_id"] = home.scope_id
-            send_metadata = _non_conversational_metadata(metadata, platform=platform)
-            if send_metadata is not None or transport.is_relay:
-                result = await transport.send(platform, str(home.chat_id), message, metadata=send_metadata)
-            else:
-                result = await transport.adapter.send(str(home.chat_id), message)
-            if _send_failed(result):
-                logger.warning(failure_fmt, platform.value, home.chat_id, _send_error(result))
+        with send_origin.origin(f"gateway-notice:{_notice_label(failure_fmt)}"):
+            try:
+                metadata = self._thread_metadata_for_target(platform, home.chat_id, home.thread_id, adapter=transport.adapter)
+                if transport.is_relay:
+                    metadata = dict(metadata or {})
+                    if home.user_id:
+                        metadata["user_id"] = home.user_id
+                    if home.scope_id:
+                        metadata["scope_id"] = home.scope_id
+                send_metadata = _non_conversational_metadata(metadata, platform=platform)
+                if send_metadata is not None or transport.is_relay:
+                    result = await transport.send(platform, str(home.chat_id), message, metadata=send_metadata)
+                else:
+                    result = await transport.adapter.send(str(home.chat_id), message)
+                if _send_failed(result):
+                    logger.warning(failure_fmt, platform.value, home.chat_id, _send_error(result))
+                    return False
+                return True
+            except Exception as exc:
+                logger.warning(failure_fmt, platform.value, home.chat_id, exc)
                 return False
-            return True
-        except Exception as exc:
-            logger.warning(failure_fmt, platform.value, home.chat_id, exc)
-            return False
 
     _planned_restart_notice_lock: Optional[asyncio.Lock] = None
 

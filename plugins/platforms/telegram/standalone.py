@@ -127,6 +127,8 @@ def _telegram_bot(token, extra=None):
     defaults (same URLs) on failure."""
     from telegram import Bot
     from gateway.platforms.base import describe_proxy_error, resolve_proxy_url, safe_proxy_url_for_log
+    from plugins.platforms.telegram import send_count
+    send_count.install("cli")     # count this process's sends (~/ops/logs/joey-inbox.log), path=cli
     proxy = None
     extra = extra or {}
     from plugins.platforms.telegram.telegram_network import bot_api_urls

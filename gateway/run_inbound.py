@@ -21,6 +21,7 @@ from pathlib import Path
 
 from agent.i18n import t
 from gateway.config import Platform
+from gateway import send_origin
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
@@ -1350,6 +1351,12 @@ class GatewayInboundMixin(
         return True, await admit_message(authority, event)
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
+        """The turn, counted as ``partner-reply``: every Telegram send the gateway makes for this turn
+        is logged under that sender (``gateway.send_origin`` -> the send-count line)."""
+        with send_origin.origin("partner-reply"):
+            return await self._handle_message_impl(event)
+
+    async def _handle_message_impl(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
         from gateway.run import _AGENT_PENDING_SENTINEL

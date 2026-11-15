@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional
 
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from gateway import send_origin
 
 
 # Log-record parity with the origin module.
@@ -1786,6 +1787,18 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
 
 
 def _deliver_result(
+    job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
+) -> Optional[str]:
+    """``_deliver_result_impl`` under this job's send-count origin.
+
+    Every Telegram send inside is counted as ``cron:<job id>`` in ``~/ops/logs/joey-inbox.log``
+    (``gateway.send_origin`` -> the counter the Telegram plugin installs at ``telegram.Bot._do_post``).
+    """
+    with send_origin.origin(f"cron:{job.get('id') or '?'}"):
+        return _deliver_result_impl(job, content, adapters, loop, for_failure=for_failure)
+
+
+def _deliver_result_impl(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
     """Deliver job output to the configured target(s). With ``adapters``/``loop`` (gateway

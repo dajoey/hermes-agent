@@ -8,6 +8,7 @@ import os
 import re
 
 from agent.secret_scope import get_secret
+from gateway import send_origin
 
 # Pinned name: these lines stay under `hermes logs --component tools`.
 logger = logging.getLogger("tools.send_message_tool")
@@ -147,6 +148,16 @@ def _authorize_relay_target(platform_name: str, chat_id, thread_id=None, *,
 
 
 def _handle_send(args):
+    """The ``send_message`` tool's send, counted as ``send-message-tool`` (``gateway.send_origin``).
+
+    The outer seam: it also covers the routes that never reach ``_send_via_adapter`` (Telegram's own
+    plugin standalone sender, the native Matrix route, a plugin's ``send_message_handler``).
+    """
+    with send_origin.origin("send-message-tool"):
+        return _handle_send_impl(args)
+
+
+def _handle_send_impl(args):
     target, message = args.get("target", ""), args.get("message", "")
     if not target or not message:
         return tool_error("Both 'target' and 'message' are required")
@@ -499,6 +510,15 @@ async def _dispatch_on_gateway_loop(runner, make_coro, log_message):
 
 async def _send_via_adapter(platform, pconfig, chat_id, chunk, *, thread_id=None, media_files=None,
                             force_document=False):
+    """The send-message tool's own send, counted as ``send-message-tool`` (``gateway.send_origin``):
+    one entry covers the gateway-adapter path and the standalone one."""
+    with send_origin.origin("send-message-tool"):
+        return await _send_via_adapter_impl(platform, pconfig, chat_id, chunk, thread_id=thread_id,
+                                            media_files=media_files, force_document=force_document)
+
+
+async def _send_via_adapter_impl(platform, pconfig, chat_id, chunk, *, thread_id=None, media_files=None,
+                                 force_document=False):
     """Live in-process gateway adapter first, else the plugin's ``standalone_sender_fn`` (cron),
     else an error naming both; media uses the adapter's native media APIs under the same rules."""
     platform_name = platform.value if hasattr(platform, "value") else str(platform)

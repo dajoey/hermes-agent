@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway import send_origin
 from gateway.wake import session_owned_by_profile
 
 
@@ -693,6 +694,12 @@ class _KanbanNotification:
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
+        """Send one text ping under this event's send-count origin; raises on adapter exception or
+        SendResult(success=False)."""
+        with send_origin.origin(f"kanban:{getattr(ev, 'kind', '?')}"):
+            return await self._send_event_impl(ev, msg)
+
+    async def _send_event_impl(self, ev: Any, msg: str) -> bool:
         """Send one text ping; raises on adapter exception or SendResult(success=False)."""
         from gateway.warning_notifications import present_notification
         sub, adapter = self.sub, self.adapter

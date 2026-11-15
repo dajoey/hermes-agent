@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from agent.i18n import t
+from gateway import send_origin
 from gateway.config import Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
@@ -1030,16 +1031,17 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         for success=False, ``raise_fmt`` (default ``fail_fmt``) for a raise; True only on a delivered send.
         Every shutdown notice races live turns, so it always carries the interim marker (#98432)."""
         from gateway.run import _interim_metadata
-        kw["metadata"] = _interim_metadata(kw.get("metadata"))
-        try:
-            result = await adapter.send(chat_id, msg, **kw)
-        except Exception as e:
-            logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
-            return False
-        if _send_failed(result):
-            logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
-            return False
-        return True
+        with send_origin.origin("gateway-notice:shutdown"):
+            kw["metadata"] = _interim_metadata(kw.get("metadata"))
+            try:
+                result = await adapter.send(chat_id, msg, **kw)
+            except Exception as e:
+                logger.debug(raise_fmt or fail_fmt, platform_str, chat_id, e)
+                return False
+            if _send_failed(result):
+                logger.debug(fail_fmt, platform_str, chat_id, _send_error(result))
+                return False
+            return True
 
     async def _notify_active_sessions_of_shutdown(self) -> None:
         """Send shutdown/restart notifications to active chats and home channels.

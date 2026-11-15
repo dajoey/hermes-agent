@@ -2933,6 +2933,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             logger.error("[%s] No bot token configured", self.name)
             self._set_fatal_error("missing_credentials", "No bot token configured", retryable=False)
             return False
+        # Count this process's Telegram sends to the owner's chat (~/ops/logs/joey-inbox.log), at
+        # telegram.Bot._do_post. Best-effort: it never blocks or fails a connect.
+        from plugins.platforms.telegram import send_count
+        send_count.install("gateway")
         try:
             if not self._acquire_platform_lock('telegram-bot-token', self.config.token, 'Telegram bot token'):
                 return False
