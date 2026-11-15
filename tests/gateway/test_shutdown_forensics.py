@@ -179,3 +179,88 @@ class TestParseSystemdDuration:
 # ---------------------------------------------------------------------------
 # check_systemd_timing_alignment
 # ---------------------------------------------------------------------------
+
+class TestCheckSystemdTimingAlignment:
+
+    def test_verdict_uses_the_owning_manager_value(self, monkeypatch):
+        """The alignment dict is computed from the value of the unit on the manager that owns it;
+        a 90s loaded unit under a 210s stop budget is a real mismatch (the warning must fire)."""
+        monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+        monkeypatch.setattr(sf, "_cgroup_unit",
+                            lambda: ("hermes-gateway.service", "/system.slice/hermes-gateway.service"))
+        monkeypatch.setattr(sf, "_systemd_timeout_stop_us", lambda unit, path="": 90 * 1_000_000)
+        assert sf.check_systemd_timing_alignment(180.0, 30.0) == {
+            "unit": "hermes-gateway.service", "timeout_stop_sec": 90.0,
+            "drain_timeout": 180.0, "cron_drain_timeout": 30.0,
+            "expected_min": 210.0, "mismatch": True,
+        }
+
+    def test_no_unit_in_cgroup_is_undeterminable(self, monkeypatch):
+        monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+        monkeypatch.setattr(sf, "_cgroup_unit", lambda: (None, ""))
+        assert sf.check_systemd_timing_alignment(180.0, 30.0) is None
+
+
+# ---------------------------------------------------------------------------
+# _systemd_timeout_stop_us — owning-manager order + not-found guard
+# ---------------------------------------------------------------------------
+
+class TestSystemdTimeoutStopUs:
+    """A systemd manager that does not have the unit still answers ``show`` with rc=0 and its
+    compiled-in default (90s), so a manager default must never be reported as the unit's value."""
+
+    @staticmethod
+    def _fake_systemctl(monkeypatch, responses):
+        """responses: {flags-tuple-before-'show': (stdout, returncode)}. Returns the call log."""
+        calls: list[tuple[str, ...]] = []
+
+        def run(cmd, **_kwargs):
+            flags = tuple(cmd[1:cmd.index("show")])
+            calls.append(flags)
+            stdout, returncode = responses[flags]
+            return subprocess.CompletedProcess(cmd, returncode, stdout, "")
+
+        monkeypatch.setattr(sf.subprocess, "run", run)
+        return calls
+
+    def test_skips_manager_that_lacks_the_unit(self, monkeypatch):
+        """User manager: not-found + its 90s default; system manager: the real 210s. The
+        user-manager default must never win (card t_d78fd035's false positive)."""
+        self._fake_systemctl(monkeypatch, {
+            ("--user",): ("LoadState=not-found\nTimeoutStopUSec=1min 30s\n", 0),
+            (): ("LoadState=loaded\nTimeoutStopUSec=3min 30s\n", 0),
+        })
+        assert sf._systemd_timeout_stop_us(
+            "hermes-gateway.service", "/system.slice/hermes-gateway.service") == 210 * 1_000_000
+
+    def test_not_found_on_every_manager_is_undeterminable(self, monkeypatch):
+        self._fake_systemctl(monkeypatch, {
+            ("--user",): ("LoadState=not-found\nTimeoutStopUSec=1min 30s\n", 0),
+            (): ("LoadState=not-found\nTimeoutStopUSec=1min 30s\n", 0),
+        })
+        assert sf._systemd_timeout_stop_us("ghost.service", "/system.slice/ghost.service") is None
+
+    def test_system_slice_cgroup_tries_system_manager_first(self, monkeypatch):
+        calls = self._fake_systemctl(monkeypatch, {
+            (): ("LoadState=loaded\nTimeoutStopUSec=3min 30s\n", 0),
+        })
+        assert sf._systemd_timeout_stop_us(
+            "hermes-gateway.service", "/system.slice/hermes-gateway.service") == 210 * 1_000_000
+        assert calls[0] == ()  # owning manager first: first query carries no --user
+
+    def test_user_slice_cgroup_tries_user_manager_first(self, monkeypatch):
+        calls = self._fake_systemctl(monkeypatch, {
+            ("--user",): ("LoadState=loaded\nTimeoutStopUSec=2min\n", 0),
+        })
+        path = "/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service"
+        assert sf._systemd_timeout_stop_us("hermes-gateway.service", path) == 120 * 1_000_000
+        assert calls[0] == ("--user",)
+
+    def test_stale_loaded_unit_still_reports_its_value(self, monkeypatch):
+        """A genuinely stale unit (loaded, 90s against a 210s budget) yields 90s — the real
+        mismatch signal is preserved, only manager defaults are filtered."""
+        self._fake_systemctl(monkeypatch, {
+            (): ("LoadState=loaded\nTimeoutStopUSec=90s\n", 0),
+        })
+        assert sf._systemd_timeout_stop_us(
+            "hermes-gateway.service", "/system.slice/hermes-gateway.service") == 90 * 1_000_000

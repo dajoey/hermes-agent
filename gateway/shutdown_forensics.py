@@ -214,15 +214,10 @@ def check_systemd_timing_alignment(
     """
     if not os.environ.get("INVOCATION_ID"):
         return None  # Not running under systemd (or at least not directly)
-    # /proc/self/cgroup: "0::/user.slice/.../hermes-gateway.service"
-    unit_name: Optional[str] = None
-    with contextlib.suppress(OSError), open("/proc/self/cgroup", encoding="utf-8") as fh:
-        for line in fh:
-            parts = reversed(line.strip().split("/"))
-            unit_name = next((p for p in parts if p.endswith(".service")), None)
-            if unit_name:
-                break
-    if (timeout_us := _systemd_timeout_stop_us(unit_name) if unit_name else None) is None:
+    unit_name, cgroup_path = _cgroup_unit()
+    if not unit_name:
+        return None
+    if (timeout_us := _systemd_timeout_stop_us(unit_name, cgroup_path)) is None:
         return None
     timeout_stop_sec = timeout_us / 1_000_000.0
     expected = float(resolve_systemd_timeout_stop_sec(drain_timeout, cron_drain_timeout))
@@ -231,24 +226,59 @@ def check_systemd_timing_alignment(
             "mismatch": timeout_stop_sec < expected}
 
 
-def _systemd_timeout_stop_us(unit_name: str) -> Optional[int]:
-    """``TimeoutStopUSec`` of ``unit_name`` in microseconds; ``--user`` first (hermes' usual)."""
-    for flag in (["--user"], []):
+def _cgroup_unit() -> tuple[Optional[str], str]:
+    """The systemd unit this process runs in and its raw cgroup path, from /proc/self/cgroup
+    ("0::/system.slice/hermes-gateway.service"). (None, "") when not determinable."""
+    unit_name: Optional[str] = None
+    cgroup_path = ""
+    with contextlib.suppress(OSError), open("/proc/self/cgroup", encoding="utf-8") as fh:
+        for line in fh:
+            cgroup_path = line.strip().split(":", 2)[-1].strip()
+            unit_name = next((p for p in reversed(cgroup_path.split("/")) if p.endswith(".service")), None)
+            if unit_name:
+                break
+    return unit_name, cgroup_path
+
+
+def _manager_flag_order(cgroup_path: str) -> list[list[str]]:
+    """``systemctl`` scope flags to try, owning manager first. A cgroup under ``system.slice`` names
+    a system-manager unit even when the user manager is reachable from the process env (systemd
+    drop-ins export ``XDG_RUNTIME_DIR``/``DBUS_SESSION_BUS_ADDRESS`` into services); anything else
+    keeps the historical ``--user``-first order. A wrong guess is harmless: a manager that does not
+    have the unit is skipped by the LoadState guard in :func:`_systemd_timeout_stop_us`."""
+    return [[], ["--user"]] if "system.slice" in cgroup_path else [["--user"], []]
+
+
+def _systemd_timeout_stop_us(unit_name: str, cgroup_path: str = "") -> Optional[int]:
+    """``TimeoutStopUSec`` of ``unit_name`` in microseconds, queried from the manager that owns the
+    unit first (see :func:`_manager_flag_order`). A manager that does not have the unit still
+    answers rc=0 with its compiled-in default (90s), so each query also asks for ``LoadState``:
+    ``not-found`` skips that manager instead of reporting a default that was never configured."""
+    for flag in _manager_flag_order(cgroup_path):
         try:
             result = subprocess.run(
-                ["systemctl", *flag, "show", unit_name, "--property=TimeoutStopUSec"],
+                ["systemctl", *flag, "show", unit_name,
+                 "--property=LoadState", "--property=TimeoutStopUSec"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.0,
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError):
             continue
+        if result.returncode != 0:
+            continue
+        load_state: Optional[str] = None
+        timeout_us: Optional[int] = None
         # Output: "TimeoutStopUSec=1min 30s" or "TimeoutStopUSec=90000000"
-        for line in result.stdout.splitlines() if result.returncode == 0 else ():
-            if line.startswith("TimeoutStopUSec="):
+        for line in result.stdout.splitlines():
+            if line.startswith("LoadState="):
+                load_state = line.split("=", 1)[1].strip()
+            elif line.startswith("TimeoutStopUSec="):
                 value = line.split("=", 1)[1].strip()
                 timeout_us = int(value) if value.isdigit() else parse_systemd_duration_to_us(value)
-                if timeout_us is not None:
-                    return timeout_us
+        if load_state == "not-found":
+            continue  # absent from THIS manager: its TimeoutStopUSec is the manager default, not ours
+        if timeout_us is not None:
+            return timeout_us
     return None
 
 
