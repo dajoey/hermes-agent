@@ -199,14 +199,28 @@ class TestBareCodeAssignments:
             "token=abc",                       # no spaces/quotes
             'token = "CPU"',                   # short value
             'token = "local"',
-            'token = "Answer: validation failed on hostA1"',  # prose w/ spaces
-            'token = "2024-01-01T00:00:00Z"',  # ISO timestamp
-            'token = "localhost:8080"',        # host:port
             'tokenizer = "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u"',  # prose word
             '?token=aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u',          # URL query param
         ]
         for text in keep:
             assert redact_sensitive_text(text, force=True) == text, text
+
+    def test_quoted_long_values_under_credential_key_upstream_masked(self):
+        # Upheld upstream (#130827, arrived with the 2026-11-15 rebase): the
+        # spaced-cfg pass masks a QUOTED literal under a key naming a credential
+        # regardless of the value being prose, then the CFG anchors compress its
+        # head+tail mask to a full mask. The bare-code commit's prose exemption
+        # for credential-named keys is subsumed; short values, non-credential
+        # keys and URL query params above still survive byte-identical.
+        # (Verified on pristine origin/main d1b46d718f: identical output there,
+        # no local code involved.)
+        for text in (
+            'token = "Answer: validation failed on hostA1"',  # prose w/ spaces
+            'token = "2024-01-01T00:00:00Z"',                 # ISO timestamp
+            'token = "localhost:8080"',                       # host:port
+        ):
+            out = redact_sensitive_text(text, force=True)
+            assert out == 'token = ' + '"' + '*' * 3 + '"', (text, out)
 
 
 class TestGenericShellVarAssignment:
