@@ -81,6 +81,52 @@ def test_terminal_refuses_writes_into_a_locked_skill_but_not_reads(locked_home, 
     assert (reason is not None) is blocked, reason
 
 
+@pytest.mark.parametrize("command, blocked", [
+    ("git -C {H} add HERMES-LOCAL-PLAN.md", False),
+    ("git -C {H} add -A", False),
+    ("git -C {H} commit -m x -- scripts/a.py", False),
+    ("git -C {H} commit -a -m x", False),
+    ("git -C {H} commit -m \"{L}/SKILL.md\"", False),
+    ("git -C {H} add skills/ops/locked-skill/SKILL.md", True),
+    ("git -C {H} add -- skills/ops/locked-skill/SKILL.md", True),
+    ("git -C {H} commit -m msg -- skills/.usage.json", True),
+    ("git -C {H} commit -m msg skills/ops/locked-skill/SKILL.md", True),
+    ("git -C {L} add -A", True),
+    ("git -C {L} commit -m x", True),
+    ("git -C {H} checkout -- .", True),
+    ("git -C {H} stash", True),
+    ("git -C {H} reset --hard", True),
+    ("git -C {H} -c core.fsmonitor='rm -f {L}/SKILL.md' add -A", True),
+    ("git -C {H} -c core.editor='rm {L}/SKILL.md' commit -e", True),
+    ("git -C {H} -c core.hooksPath=/x commit -m y", True),
+    ("git -C {H} --config-env=core.editor=EDV commit -m y", True),
+    ("git -C {H} --config-env core.editor=EDV add -A", True),
+    ("git -C {H} --exec-path=/x add -A", True),
+    ("git -C {H} --exec-path add -A", True),
+    ("git -C {H} --git-dir=/x/.git add -A", True),
+    ("git -C {H} --work-tree={H} add -A", True),
+    ("git -C {H} commit --edit -m y", True),
+    ("git -C {H} commit --ed -m y", True),
+    ("git -C {H} commit -S -m y", True),
+    ("git -C {H} commit --gpg-sign -m y", True),
+    ("git -C {H} commit --gpg-sign=k -m y", True),
+    ("git -C {H} commit -Sm y", True),
+    ("git -C {H} commit -em y", True),
+    ("git -C {H} commit -um y", True),
+    ("git -C {H} commit -m y --pathspec-from=f", True),
+    ("git -C {H} add --pathspec-f=f", True),
+    ("git -C {H} add :/skills/ops/locked-skill/SKILL.md", True),
+    ("git -C {H} add ':(top)skills/ops/locked-skill/SKILL.md'", True),
+    ("git -C {H} commit -am msg -- scripts/a.py", False),
+    ("git -C {H} commit --mess msg -- scripts/a.py", False),
+])
+def test_git_add_and_commit_refuse_only_locked_paths(locked_home, command, blocked):
+    from tools.skill_lock import command_refusal
+    lock_dir = locked_home / "skills/ops/locked-skill"
+    reason = command_refusal(command.format(L=lock_dir, H=locked_home), str(locked_home))
+    assert (reason is not None) is blocked, reason
+
+
 def test_lock_resolves_by_display_name_as_well_as_directory(locked_home):
     """Locks are keyed by directory; the curator's rows carry the frontmatter name."""
     from tools import skill_usage

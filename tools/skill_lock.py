@@ -34,6 +34,16 @@ _INPLACE_EDITORS = frozenset({"sed", "perl", "ruby"})
 _GIT_MUTATIONS = frozenset({
     "add", "am", "apply", "checkout", "clean", "commit", "merge", "mv", "pull", "rebase", "reset",
     "restore", "revert", "rm", "stash", "switch", "cherry-pick"})
+# Index/history-only verbs: refused for locked paths named as operands, not for an ancestor directory.
+_INDEX_ONLY_GIT = frozenset({"add", "commit"})
+_COMMIT_SHORT_VALUE_OPTS = frozenset("mFCct")
+_COMMIT_RISKY_SHORT = frozenset("eSu")  # editor, signing program, -u<mode> (attached value)
+_GIT_RISKY_LONG_OPTS = {
+    "add": ("--pathspec-from-file",),
+    "commit": ("--pathspec-from-file", "--edit", "--gpg-sign")}
+_COMMIT_LONG_VALUE_OPTS = frozenset({
+    "--message", "--file", "--author", "--date", "--template", "--fixup", "--squash", "--trailer",
+    "--cleanup", "--reuse-message", "--reedit-message"})
 _INTERPRETERS = re.compile(
     r"^(?:python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|bash|sh|zsh|dash|ksh|pwsh|powershell)$")
 _WRAPPERS = frozenset({"sudo", "env", "command", "builtin", "exec", "nohup", "setsid", "time", "nice", "xargs"})
@@ -352,16 +362,70 @@ def _check_find(verb: str, args: list[str], scope: _Scope) -> str | None:
 def _check_git(verb: str, args: list[str], scope: _Scope) -> str | None:
     if verb != "git":
         return None
-    where, rest = scope.cwd, list(args)
+    where, rest, runs_code = scope.cwd, list(args), False
     while rest and rest[0].startswith("-"):
         flag = rest.pop(0)
         if flag == "-C" and rest:
             where = _expand(rest.pop(0), scope.cwd, scope.env)[0]
-        elif flag in ("-c", "--git-dir", "--work-tree") and rest:
-            rest.pop(0)
+        elif flag in ("-c", "--git-dir", "--work-tree", "--config-env"):
+            runs_code = True  # configuration or another tree can run code or retarget the checkout
+            if rest:
+                rest.pop(0)
+        elif flag.startswith(("-c", "--config-env=", "--exec-path", "--git-dir=", "--work-tree=")):
+            runs_code = True
+    if rest and rest[0] in _INDEX_ONLY_GIT and not runs_code:
+        return _check_git_index_verb(rest[0], rest[1:], where, scope)
     if rest and rest[0] in _GIT_MUTATIONS:
         return _hit(where, scope.locked, scope.record, ancestor="any")
     return None
+
+
+def _long_opt_matches(arg: str, names: Iterable[str]) -> bool:
+    """git accepts any unambiguous prefix of a long option: does *arg* (``--name[=v]``) abbreviate one?"""
+    name = arg.split("=", 1)[0]
+    return len(name) > 2 and any(n.startswith(name) for n in names)
+
+
+def _git_path_operands(verb: str, args: list[str]) -> list[str] | None:
+    """Path operands of ``git add`` / ``git commit``; None when the command can run code (an editor,
+    a signing program) or its operands cannot be read (a pathspec file, ``:`` pathspec magic)."""
+    paths, after_dashes, i = [], False, 0
+    while i < len(args):
+        arg, i = args[i], i + 1
+        if after_dashes or not arg.startswith("-") or arg == "-":
+            if arg.startswith(":"):
+                return None
+            paths.append(arg)
+        elif arg == "--":
+            after_dashes = True
+        elif arg.startswith("--"):
+            if _long_opt_matches(arg, _GIT_RISKY_LONG_OPTS[verb]):
+                return None
+            if verb == "commit" and "=" not in arg and _long_opt_matches(arg, _COMMIT_LONG_VALUE_OPTS):
+                i += 1
+        elif verb == "commit":
+            # A short cluster: the first value-taking letter takes the rest of the word, or the
+            # next word when it is the last letter (`-am msg`, `-mmsg`).
+            if set(arg[1:]) & _COMMIT_RISKY_SHORT:
+                return None
+            for pos, ch in enumerate(arg[1:], 1):
+                if ch in _COMMIT_SHORT_VALUE_OPTS:
+                    if pos == len(arg) - 1:
+                        i += 1
+                    break
+    return paths
+
+
+def _check_git_index_verb(verb: str, args: list[str], where: str, scope: _Scope) -> str | None:
+    """``git add`` / ``git commit`` change the index and history, never working-tree files: refuse only
+    when the git directory is inside a locked skill, or a path operand is a locked file or the record."""
+    if reason := _hit(where, scope.locked, scope.record):
+        return reason
+    paths = _git_path_operands(verb, args)
+    if paths is None:
+        return _hit(where, scope.locked, scope.record, ancestor="any")
+    return next((r for word in paths for path in _expand(word, where, scope.env)
+                 if (r := _hit(path, scope.locked, scope.record))), None)
 
 
 def _check_extract(verb: str, args: list[str], scope: _Scope) -> str | None:
