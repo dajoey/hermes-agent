@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -255,6 +256,12 @@ def _load_config_basic_auth_section() -> dict:
 # these (nor a space), and everyone who copied the same line would share the same key.
 _UNEXPANDED_SHELL_MARKERS = ("$(", "`", "openssl rand")
 
+# An unexpanded config-level env reference, e.g. ``${env:HERMES_DASHBOARD_BASIC_AUTH_SECRET}``
+# read with its ``.env`` not loaded (interrupted update, 2026-11-15): the literal text must
+# never become the signing key, the password hash or a credential. Base64/hex passwords and
+# real secrets never contain this shape.
+_UNRESOLVED_ENV_REF = re.compile(r"\$\{[^}]*\}")
+
 # The error above only reaches the log files, not the console of ``hermes serve`` /
 # ``hermes dashboard``; one stderr line per process makes it visible there too.
 _shell_text_secret_reported = False
@@ -310,6 +317,18 @@ def _settings() -> dict:
     password_hash = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "password_hash")
     plaintext = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "password")
     ttl_raw = setting("HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS", "session_ttl_seconds")
+    # Fail closed on unexpanded ${env:...} references (e.g. .env not loaded at start, so
+    # config.yaml placeholders survive verbatim): signing with the literal placeholder
+    # rejects every valid session and clears clients' cookies, so the provider must not
+    # register at all — on a non-loopback bind the dashboard then refuses to serve.
+    raw_secret = resolve_env_or_cfg("HERMES_DASHBOARD_BASIC_AUTH_SECRET", section.get("secret"))
+    for key, value in (("username", username), ("password_hash", password_hash),
+                       ("password", plaintext), ("secret", raw_secret)):
+        if value and _UNRESOLVED_ENV_REF.search(value):
+            raise SkipRegistration(
+                f"dashboard.basic_auth.{key} still holds an unresolved ${{...}} reference "
+                "(the .env file was likely not loaded); the username/password provider is "
+                "not registered", level="error")
     if not username:
         raise SkipRegistration(
             "dashboard.basic_auth.username is not set (and HERMES_DASHBOARD_BASIC_AUTH_USERNAME "
