@@ -38,6 +38,92 @@ def custom_profile():
     return profile
 
 
+class TestZaiPlainPaasGlm53EffortClamp:
+    """Z.ai plain PaaS endpoints: the GLM-5.3 family accepts exactly low/high/max.
+
+    The ``zai-balance`` failover rungs (base_url ``https://api.z.ai/api/paas/v4``) reject
+    ``medium`` and ``none`` with HTTP 400 error 1210 — "This model always engages in thinking
+    and cannot be disabled; please use low, high, or max" (live-verified 2026-11-15, card
+    t_52508290) — so every worker on a medium-effort profile crashed the moment its chain
+    failed over. The clamp keeps the GLM-5.3-family vocabulary endpoint-scoped: GLM-5.2 and
+    older keep their ladder, and the coding endpoint (``/api/coding/paas/v4``) takes the full
+    low..max scale for GLM-5.3.
+    """
+
+    _PAAS = "https://api.z.ai/api/paas/v4"
+    _CODING = "https://api.z.ai/api/coding/paas/v4"
+
+    def test_medium_clamps_to_low(self, custom_profile):
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "medium"}, model="glm-5.3-flash", base_url=self._PAAS,
+        )
+        assert tl == {"reasoning_effort": "low"}
+        assert eb == {}
+
+    def test_disabled_clamps_to_low_not_none(self, custom_profile):
+        """The endpoint cannot disable thinking: 'none' 400s exactly like 'medium'."""
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": False}, model="glm-5.3-flash", base_url=self._PAAS,
+        )
+        assert tl == {"reasoning_effort": "low"}
+        assert eb == {}
+
+    def test_none_effort_clamps_to_low(self, custom_profile):
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "none"}, model="glm-5.3-flash", base_url=self._PAAS,
+        )
+        assert tl == {"reasoning_effort": "low"}
+        assert eb == {}
+
+    def test_accepted_levels_pass_through(self, custom_profile):
+        for effort, expected in (("low", "low"), ("high", "high"), ("max", "max")):
+            eb, tl = custom_profile.build_api_kwargs_extras(
+                reasoning_config={"enabled": True, "effort": effort}, model="glm-5.3-flash", base_url=self._PAAS,
+            )
+            assert tl == {"reasoning_effort": expected}
+            assert eb == {}
+
+    def test_xhigh_never_escalates_above_high(self, custom_profile):
+        """xhigh requests the top tier, but this endpoint's published ladder tops at max via
+        the shared clamp: nearest weaker supported level is high."""
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "xhigh"}, model="glm-5.3-flash", base_url=self._PAAS,
+        )
+        assert tl == {"reasoning_effort": "high"}
+        assert eb == {}
+
+    def test_glm_5_2_medium_untouched_on_same_endpoint(self, custom_profile):
+        """GLM-5.2 keeps its own ladder on the plain PaaS endpoint (medium accepted, live)."""
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "medium"}, model="glm-5.2", base_url=self._PAAS,
+        )
+        assert tl == {"reasoning_effort": "medium"}
+        assert eb == {}
+
+    def test_coding_endpoint_medium_untouched(self, custom_profile):
+        """The coding endpoint takes the full low..max ladder for GLM-5.3 (#91789)."""
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "medium"}, model="glm-5.3-flash", base_url=self._CODING,
+        )
+        assert tl == {"reasoning_effort": "medium"}
+        assert eb == {}
+
+    def test_non_zai_endpoint_medium_untouched(self, custom_profile):
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "medium"}, model="glm-5.3-flash",
+            base_url="https://relay.example.com/v1",
+        )
+        assert tl == {"reasoning_effort": "medium"}
+        assert eb == {}
+
+    def test_disabled_on_non_zai_endpoint_still_none(self, custom_profile):
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": False}, model="glm-5.3-flash", base_url=self._CODING,
+        )
+        assert tl == {"reasoning_effort": "none"}
+        assert eb == {}
+
+
 class TestCustomReasoningWireShape:
     """``build_api_kwargs_extras`` produces the correct wire format."""
 

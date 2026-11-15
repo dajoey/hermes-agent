@@ -161,6 +161,32 @@ def kimi_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
     return KIMI_K3_EFFORTS if _KIMI_K3_SLUG_RE.search(m) else KIMI_K2_EFFORTS
 
 
+#: Z.ai / Zhipu plain PaaS endpoints (``api.z.ai`` and ``open.bigmodel.cn`` ``/api/paas/v4``):
+#: the GLM-5.3 family there always thinks and the wire accepts exactly low/high/max —
+#: ``medium`` and ``none`` both 400 with error 1210 "This model always engages in thinking and
+#: cannot be disabled; please use low, high, or max" (live-verified 2026-11-15, card t_52508290).
+#: The coding endpoint (``/api/coding/paas/v4``) takes the full :data:`GLM53_EFFORTS` ladder for
+#: GLM-5.3 (#91789), and GLM-5.2 and older keep their own vocabularies on both endpoints.
+ZAI_PAAS_GLM53_EFFORTS: tuple[str, ...] = ("low", "high", "max")
+
+_GLM53_FAMILY_TOKENS: tuple[str, ...] = ("glm-5.3", "glm-5-3", "glm-5p3")
+
+
+def zai_plain_paas_glm53_efforts(base_url: Optional[str], model: Optional[str]) -> Optional[tuple[str, ...]]:
+    """:data:`ZAI_PAAS_GLM53_EFFORTS` when *model* is GLM-5.3-family on a Z.ai plain PaaS
+    endpoint, else ``None`` (route carries no narrower vocabulary). Named custom providers
+    (``zai-balance`` failover rungs) resolve to the generic custom profile, which consults
+    this at its wire-emission boundary — the single clamp point for every caller."""
+    url = (base_url or "").strip().lower()
+    if "/api/paas/v4" not in url or "/coding/" in url:
+        return None
+    host = url.split("//", 1)[-1].split("/", 1)[0]
+    if host not in ("api.z.ai", "open.bigmodel.cn"):
+        return None
+    m = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return ZAI_PAAS_GLM53_EFFORTS if any(token in m for token in _GLM53_FAMILY_TOKENS) else None
+
+
 def clamp_effort(
     effort: Optional[str], supported: Optional[Sequence[str]], overrides: Optional[dict[str, str]] = None,
 ) -> Optional[str]:

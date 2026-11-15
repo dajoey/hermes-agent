@@ -4,7 +4,7 @@ provider="custom" (Ollama, vLLM, llama.cpp, GLM-5.2 on ARK, …)."""
 from typing import Any
 from urllib.parse import urlparse
 
-from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, clamp_effort
+from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, clamp_effort, zai_plain_paas_glm53_efforts
 from providers import register_provider
 from providers.base import ProviderProfile
 from utils import base_url_host_matches
@@ -70,11 +70,22 @@ class CustomProfile(ProviderProfile):
         # think=True (Ollama-only flag).
         if reasoning_config and isinstance(reasoning_config, dict):
             effort = (reasoning_config.get("effort") or "").strip().lower()
+            # Z.ai plain PaaS endpoints: the GLM-5.3 family accepts exactly low/high/max —
+            # ``medium`` and ``none`` 400 (error 1210), which crashed every medium-effort
+            # profile's fail-over to a ``zai-balance`` rung (card t_52508290).
+            zai_paas = zai_plain_paas_glm53_efforts(str(ctx.get("base_url") or ""), ctx.get("model"))
             if effort == "none" or reasoning_config.get("enabled", True) is False:
-                # See #14820.
-                top_level["reasoning_effort"] = "none"
-                if _looks_like_ollama_endpoint(ctx.get("base_url")):
-                    extra_body["think"] = False
+                if zai_paas:
+                    # Thinking cannot be disabled there; low is its lightest supported mode
+                    # (the zai profile makes the same call for GLM-5.3 on the coding endpoint).
+                    top_level["reasoning_effort"] = "low"
+                else:
+                    # See #14820.
+                    top_level["reasoning_effort"] = "none"
+                    if _looks_like_ollama_endpoint(ctx.get("base_url")):
+                        extra_body["think"] = False
+            elif zai_paas:
+                top_level["reasoning_effort"] = clamp_effort(effort, zai_paas)
             elif effort and base_url_host_matches(str(ctx.get("base_url") or ""), "api.groq.com"):
                 # Groq's OpenAI-compatible wire accepts top-level reasoning_effort only as
                 # "none" / "default"; any graded level ("medium", "high") 400s (#75089).
