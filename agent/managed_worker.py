@@ -103,9 +103,11 @@ def seal_env(env: dict[str, str] | None = None) -> dict[str, str]:
     base = dict(env) if env is not None else os.environ.copy()
     # Prepend rather than overwrite: if the caller already has LD_PRELOAD
     # (e.g. from a wrapper), the seal library must run first so it can
-    # run its constructor before any other preloaded code.
+    # run its constructor before any other preloaded code.  Deduplicate
+    # so repeated seal_env() calls don't accumulate the path.
     existing = base.get("LD_PRELOAD", "")
-    base["LD_PRELOAD"] = (_SEAL_LIB + ":" + existing) if existing else _SEAL_LIB
+    parts = [p for p in existing.split(":") if p and p != _SEAL_LIB]
+    base["LD_PRELOAD"] = (_SEAL_LIB + ":" + ":".join(parts)) if parts else _SEAL_LIB
     return base
 
 
