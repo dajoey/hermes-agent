@@ -97,8 +97,9 @@ def find_release_cwd_holders(folder: Path) -> list[ReleaseHolder]:
     """Every other process whose working directory is ``folder`` (the app folder being renamed,
     e.g. ``release/win-unpacked``) or below it.
 
-    A process whose cwd cannot be read (another user's, access denied) is skipped: it cannot
-    be shown to hold the tree. Never raises.
+    A process whose cwd cannot be read (another user's, PR_SET_DUMPABLE=0 sealed) is treated
+    as a holder — conservatively, because a sealed process may be actively working inside the
+    tree. Never raises.
     """
     root = _release_root(folder)
     try:
@@ -120,6 +121,13 @@ def find_release_cwd_holders(folder: Path) -> list[ReleaseHolder]:
             holders.append(ReleaseHolder(
                 pid=int(proc.pid), name=proc.info.get("name") or "unknown program",
                 exe=_exe_or_empty(proc), create_time=float(proc.create_time()),
+            ))
+        except (PermissionError, psutil.AccessDenied):  # sealed process (PR_SET_DUMPABLE=0)
+            # Sealed process: cwd() raises AccessDenied/PermissionError.
+            # Conservatively count it as a holder.
+            holders.append(ReleaseHolder(
+                pid=int(proc.pid), name="unknown (sealed)",
+                exe="", create_time=0.0,
             ))
         except Exception:  # health: allow BLE001 -- psutil raises per-process (gone, denied, zombie)
             continue

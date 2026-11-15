@@ -1584,13 +1584,16 @@ def _profile_bound_backend_pids(canon: str, profile_dir: Path) -> list[int]:
             # Bound to THIS profile by selector flag, or by HERMES_HOME pointing at its dir.
             bound = any(normalize_profile_name(sel) == canon for sel in _argv_profile_selectors(argv))
             if not bound:
-                with contextlib.suppress(Exception):  # environ() can raise AccessDenied even same-user
+                try:
                     env_home = (proc.environ() or {}).get("HERMES_HOME", "")
                     bound = bool(env_home) and Path(env_home).resolve() == resolved_dir
+                except psutil.AccessDenied:  # Sealed process (PR_SET_DUMPABLE=0): environ() raises AccessDenied
+                    # Conservative fallback: if cmdline contains hermes, count it.
+                    bound = any("hermes" in c.lower() for c in argv)
             if bound:
                 pids.append(pid)
-        except Exception:
-            continue  # NoSuchProcess / AccessDenied / ZombieProcess and anything else
+        except Exception:  # health: allow BLE001 -- NoSuchProcess / ZombieProcess / AccessDenied from info
+            continue
     return pids
 
 

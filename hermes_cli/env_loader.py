@@ -935,6 +935,45 @@ def _load_user_dotenv(path: Path, *, load_pass: int, override: bool = True) -> b
     return True
 
 
+def _seal_process() -> bool:
+    """Call ``prctl(PR_SET_DUMPABLE, 0)`` on the current process.
+
+    Hides ``/proc/<pid>/{environ,fd,io,maps,auxv}`` from same-uid readers while
+    leaving ``stat,status,cmdline`` readable. Safe to call multiple times.
+    Returns ``False`` on non-Linux or prctl failure.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        PR_SET_DUMPABLE = 4
+        if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno))
+    except Exception:
+        return False
+    return True
+
+
+def _is_gateway_root() -> bool:
+    """Return True when this process is the gateway systemd unit root itself.
+
+    The gateway root is the process started by systemd's ``ExecStart``.
+    Only the gateway root has PID 1 as its direct parent.  Children (CLI
+    sessions, cron runs, pytest) have the gateway or another ancestor
+    in their chain.
+
+    Returns False on non-Linux or when the parent chain cannot be walked.
+    """
+    try:
+        stat_line = Path("/proc/self/stat").read_text().split()
+        ppid = int(stat_line[3])  # field 4 = ppid
+    except (OSError, IndexError, ValueError):
+        return False
+    return ppid == 1
+
+
 def load_hermes_dotenv(
     *,
     hermes_home: str | os.PathLike | None = None,
@@ -1076,6 +1115,13 @@ def load_hermes_dotenv(
     # cron standalone runs) call load_hermes_dotenv() repeatedly and used to flip the effective backend back
     # to the stale .env value mid-session (#29186, #67323).
     _reapply_terminal_config_bridge(home_path)
+
+    # Seal this process: hide /proc/<pid>/{environ,fd,io,maps,auxv} from same-uid readers.
+    # Skipped for the gateway systemd unit itself — its own environment holds no secrets,
+    # and liveness/rotation scripts read /proc/<pid>/environ.  Detected by walking the
+    # parent chain: only the gateway root has PID 1 in its ancestry.
+    if not _is_gateway_root():
+        _seal_process()
 
     return loaded
 

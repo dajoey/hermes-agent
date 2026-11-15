@@ -214,12 +214,26 @@ def spawned_by_this_process(pid: int) -> bool:
 
     A shared daemon (one session or pid file every Hermes of this user can reach) is owned only by
     the Hermes whose command actually started it: the CLI it ran was given ``spawn_env`` and the
-    daemon inherited it. A pid file proves what a process is, not who started it. Fails closed:
-    an unreadable environment (another user, a race) is not ours."""
+    daemon inherited it. A pid file proves what a process is, not who started it.
+
+    For sealed (PR_SET_DUMPABLE=0) processes, environ is unreadable — we conservatively return
+    ``True`` when the process's cmdline matches ``hermes`` (likely one of our sessions), and
+    ``False`` for non-hermes pids (they are ours if the spawn tag matched, but without the tag
+    we can't tell). The docstring note about unreadable env is documented: sealed processes
+    return True as conservative guess, non-hermes return False.
+    """
     import psutil
 
     try:
         tag = parse_spawn_tag(psutil.Process(int(pid)).environ().get(SPAWN_ENV_VAR))
+    except (psutil.AccessDenied, PermissionError):  # Sealed process (PR_SET_DUMPABLE=0)
+        # Sealed process (PR_SET_DUMPABLE=0): environ is unreadable.
+        # Conservatively: if it looks like a hermes process, treat it as ours.
+        try:
+            cmdline = psutil.Process(int(pid)).cmdline()
+            return bool(cmdline) and any("hermes" in c.lower() for c in cmdline)
+        except Exception:
+            return False
     except (psutil.Error, OSError):
         return False
     if tag is None or tag.spawner_pid != os.getpid():

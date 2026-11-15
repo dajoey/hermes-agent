@@ -186,8 +186,7 @@ def _hermes_home_for_pid(pid: int, *, require_launch_identity: bool = False, arg
     """
     # Destructive callers require launch evidence; discovery may still use sticky selection.
     env = _pid_environ(pid)
-    if env is None:
-        return None
+    from hermes_cli.main_dashboard import _dashboard_cmdline_for_pid
     from hermes_cli.profiles import get_active_profile, normalize_profile_name, profile_root_for_env_home
     argv = argv_reader(pid)
     if require_launch_identity and argv is None:
@@ -197,6 +196,22 @@ def _hermes_home_for_pid(pid: int, *, require_launch_identity: bool = False, arg
     if require_launch_identity and not argv:
         return None
     argv = argv or []
+
+    # Handle sealed (PR_SET_DUMPABLE=0) processes: environ unreadable but cmdline is.
+    # Fall back to passwd-based HOME + cmdline argv for a conservative identity.
+    if env is None:
+        if sys.platform == "win32":
+            default_home = Path(Path.home()) / "AppData" / "Local" / "hermes"
+        else:
+            default_home = Path(_pid_passwd_home(pid) or Path.home()) / ".hermes"
+        profile = _profile_flag_value(argv)
+        if profile is None:
+            if require_launch_identity:
+                return None  # Cannot verify launch identity without HOME from environ.
+            profile = get_active_profile(default_home)
+        canon = normalize_profile_name(profile) if profile else "default"
+        return str(default_home) if canon == "default" else str(default_home / "profiles" / canon)
+
     env_home = env.get("HERMES_HOME", "").strip()
     profile = _profile_flag_value(argv)
     if require_launch_identity:

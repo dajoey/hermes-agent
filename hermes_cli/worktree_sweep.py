@@ -97,23 +97,36 @@ def _proc_links(pid_dir: Path):
 
 def _linux_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[int]]:
     hits: dict[str, list[int]] = {}
+    sealed: set[int] = set()
     for pid_dir in Path("/proc").iterdir():
         if not pid_dir.name.isdigit() or int(pid_dir.name) in exclude:
             continue
+        pid = int(pid_dir.name)
         for link in _proc_links(pid_dir):
             try:
                 target = os.readlink(link)
+            except PermissionError:
+                # Sealed process (PR_SET_DUMPABLE=0): cwd/fd are root-owned.
+                # Conservatively: this pid may be working in any of the monitored roots.
+                sealed.add(pid)
+                break  # stop scanning links for this pid
             except OSError:
                 continue
             root = _inside(target.removesuffix(" (deleted)"), roots)
             if root is not None:
-                hits.setdefault(root, []).append(int(pid_dir.name))
+                hits.setdefault(root, []).append(pid)
                 break
+    # Merge sealed pids into every root they might be monitoring.
+    for root in roots:
+        for pid in sealed:
+            if pid not in hits.get(root, []):
+                hits.setdefault(root, []).append(pid)
     return hits
 
 
 def _psutil_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[int]]:
     hits: dict[str, list[int]] = {}
+    sealed_pids: set[int] = set()
     try:
         import psutil
     except ImportError:
@@ -123,10 +136,20 @@ def _psutil_live_pids(roots: list[str], exclude: frozenset) -> dict[str, list[in
             if proc.pid in exclude:
                 continue
             root = _inside(os.path.realpath(proc.cwd()), roots)
+        except (psutil.AccessDenied, PermissionError):  # Sealed process: cwd() raises AccessDenied
+            # Sealed process (PR_SET_DUMPABLE=0): cwd() raises AccessDenied.
+            # Conservatively: add to every root.
+            sealed_pids.add(proc.pid)
+            continue
         except (psutil.Error, OSError):
             continue
         if root is not None:
             hits.setdefault(root, []).append(proc.pid)
+    # Merge sealed pids into every root they might be monitoring.
+    for root in roots:
+        for pid in sealed_pids:
+            if pid not in hits.get(root, []):
+                hits.setdefault(root, []).append(pid)
     return hits
 
 
