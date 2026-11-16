@@ -77,6 +77,10 @@ def perform_api_call(
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
+    # A fresh attempt: the provider code and the gated-rung marker both describe the PREVIOUS
+    # failure. Clearing here (not in ``agent_init``) keeps the state honest without a new slot.
+    agent._last_failure_code = None
+    agent._gated_rung_skipped = False
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(

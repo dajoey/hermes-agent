@@ -1290,12 +1290,15 @@ class AIAgent(
     _try_activate_fallback = _forward("agent.chat_completion_helpers", "try_activate_fallback")
 
     def _has_pending_fallback(self) -> bool:
-        """Whether a fallback provider remains (mirrors ``try_activate_fallback``'s guard) — gates the
-        "trying fallback..." status so we never announce one that won't be attempted.
+        """Whether a fallback provider remains that THIS failure may actually take (mirrors
+        ``try_activate_fallback``'s guard, including a chain whose rungs are gated on a provider
+        code) — gates the "trying fallback..." status so we never announce one that won't be
+        attempted.
 
         See #17446.
         """
-        return getattr(self, "_fallback_index", 0) < len(getattr(self, "_fallback_chain", None) or [])
+        from agent.chat_completion_helpers import pending_fallback_rungs
+        return pending_fallback_rungs(self)
 
     _restore_primary_runtime = _forward("agent.agent_runtime_helpers", "restore_primary_runtime")
     _try_recover_primary_transport = _forward("agent.agent_runtime_helpers", "try_recover_primary_transport")

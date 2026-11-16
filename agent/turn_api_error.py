@@ -89,6 +89,10 @@ def handle_api_error(
 
     status_code = getattr(api_error, "status_code", None)
     error_context = agent._extract_api_error_context(api_error)
+    # The provider's own error-body code, if this failure carried one. Read by the gated fallback
+    # rungs (``chat_completion_helpers.rung_allowed``) to decide whether a paid rung may be taken.
+    # ``perform_api_call`` clears it before every attempt, so it always describes THIS failure.
+    agent._last_failure_code = error_context.get("provider_code") if isinstance(error_context, dict) else None
 
     # A Nous 402/403 carries the same x-nous-credits-* headers as a success, and a usage-window plan's
     # "ran out for this model" / "payment paused" state is only visible on the blocking response itself

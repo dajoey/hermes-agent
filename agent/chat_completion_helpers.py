@@ -2048,12 +2048,84 @@ def _defer_instead_of_walking(agent, reason: FailoverReason | None) -> bool:
     return True
 
 
+# ------------------------------------------------------------ gated fallback rungs (opt-in key)
+# A chain entry may opt in to "take me only for THESE provider codes" with the key
+# ``only_on_provider_codes``. The coding plan's paid balance rung (provider ``zai-balance``) carries
+# it: spending the pay-as-you-go balance is right only when the provider itself says the plan window
+# is exhausted (Z.ai HTTP 429 body code 1310, weekly/monthly). Everything else — a transport failure
+# that carried no body at all, the 5-hour window (1308), a per-minute rate limit (1302), a 5xx, an
+# unknown code — leaves the rung alone, so the run waits instead of paying. An entry WITHOUT the key
+# is unchanged: every other provider's chain walks exactly as it did before.
+BALANCE_UNLOCK_CODE = "1310"
+
+
+def rung_allowed(entry: Any, failure_code: Any) -> bool:
+    """Whether ``entry`` may be taken for a failure whose provider body code was ``failure_code``.
+
+    No ``only_on_provider_codes`` key = unchanged, always allowed. With the key: allowed only when
+    the code is one of the listed ones, and it fails CLOSED on a missing code, because a failure
+    that carried no provider code is not the weekly wall.
+    """
+    codes = entry.get("only_on_provider_codes") if isinstance(entry, dict) else None
+    if codes is None:
+        return True
+    if isinstance(codes, (str, int)):
+        codes = [codes]
+    if isinstance(codes, dict) or not hasattr(codes, "__iter__"):
+        return True
+    want = {str(c).strip() for c in codes}
+    if failure_code is None:
+        return False
+    return str(failure_code).strip() in want
+
+
+def _gated_rung(agent, entry: Any) -> bool:
+    """Mark and log a rung this failure does not unlock. Never touches ``_fallback_index``, the
+    cooldown or ``_unavailable_fallback_keys``: the walk simply did not happen, and a later failure
+    in the same turn (a real 1310) must still find the rung where it is."""
+    entry = entry if isinstance(entry, dict) else {}
+    agent._gated_rung_skipped = True
+    codes = entry.get("only_on_provider_codes")
+    listed = codes if isinstance(codes, (list, tuple, set)) else [codes]
+    logger.info("Fallback gated: %s/%s needs provider code %s, saw %s",
+                entry.get("provider") or "?", entry.get("model") or "?",
+                ",".join(str(c) for c in listed), getattr(agent, "_last_failure_code", None))
+    return True
+
+
+def _remaining_gated(agent) -> bool:
+    """True when every rung still ahead of ``_fallback_index`` is gated for this failure: the walk
+    cannot happen, so it must not arm a cooldown, take a deferral or announce itself."""
+    chain = getattr(agent, "_fallback_chain", None) or []
+    rest = chain[int(getattr(agent, "_fallback_index", 0) or 0):]
+    if not rest:
+        return False
+    code = getattr(agent, "_last_failure_code", None)
+    if any(rung_allowed(fb, code) for fb in rest):
+        return False
+    return _gated_rung(agent, rest[0])
+
+
+def pending_fallback_rungs(agent) -> bool:
+    """The gated view of ``_fallback_index < len(_fallback_chain)``: whether a rung remains that
+    this failure may actually take. The "trying fallback..." status and the terminal sites use it,
+    so a gated rung is never announced as a walk that is about to happen."""
+    chain = getattr(agent, "_fallback_chain", None) or []
+    index = int(getattr(agent, "_fallback_index", 0) or 0)
+    code = getattr(agent, "_last_failure_code", None)
+    return any(rung_allowed(fb, code) for fb in chain[index:])
+
+
 def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
     from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    # A chain whose every remaining rung is gated for this failure is not a walk that can happen:
+    # return before the cooldown and the deferral, exactly as an exhausted chain does.
+    if _remaining_gated(agent):
+        return False
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
@@ -2067,6 +2139,11 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         if agent._fallback_index >= len(agent._fallback_chain):
             return _fallback_chain_exhausted(agent, reason)
         fb = agent._fallback_chain[agent._fallback_index]
+        if not rung_allowed(fb, getattr(agent, "_last_failure_code", None)):
+            # Leave _fallback_index ON this rung (an earlier unkeyed rung was already stepped past
+            # by its own increment), so a real unlock code later in the same turn still takes it.
+            _gated_rung(agent, fb)
+            return False
         agent._fallback_index += 1
         fb_key = _fallback_entry_key(fb)
         if getattr(agent, "_unavailable_fallback_keys", None) is None:

@@ -3149,6 +3149,13 @@ def extract_api_error_context(error: Exception) -> dict[str, Any]:
         reason = payload.get("code") or payload.get("type") or payload.get("error")
         if isinstance(reason, str) and reason.strip():
             context["reason"] = reason.strip()
+        # The provider's own body code, kept SEPARATE from ``reason`` so no other provider's
+        # behaviour moves: a fallback rung may opt in to being taken only for particular codes
+        # (``only_on_provider_codes``), and it must read a code that was always there even when it
+        # arrived as an integer — which ``reason`` deliberately drops.
+        code = payload.get("code")
+        if code is not None and str(code).strip():
+            context["provider_code"] = str(code).strip()
         message = payload.get("message") or payload.get("error_description")
         if not message and isinstance(payload.get("error"), str):
             # xAI uses a top-level string ``error`` beside a structured ``code``.

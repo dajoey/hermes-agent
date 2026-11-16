@@ -1059,8 +1059,8 @@ def _resolve_unattended_deferral(agent: Any, reason: Any, error_context: Any) ->
 
 
 def _unattended_deferred_result(
-    agent: Any, reset_at: float, *, messages: List[Dict[str, Any]], api_call_count: int, classified: Any,
-) -> Dict[str, Any]:
+    agent: Any, reset_at: float, *, messages: list[dict[str, Any]], api_call_count: int, classified: Any,
+) -> dict[str, Any]:
     """Terminal turn result for a deferred unattended run.
 
     ``failed=True`` + ``failure_retryable=True`` so every existing caller treats it as
@@ -2002,7 +2002,7 @@ def route_classified_error(
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)
     ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
-    if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
+    if _should_fallback and agent._has_pending_fallback():
         # Defer-on-429 for UNATTENDED runs: this is the eager rate-limit path, and the
         # only site where the provider's reset timestamp (``error_context``) is still in
         # scope. When the policy fires, END the turn with a structured deferral instead
