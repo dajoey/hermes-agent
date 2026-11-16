@@ -810,6 +810,14 @@ def resolve_compression_fallback_route() -> Optional[dict]:
         # the same rule when the aux client walks this chain itself.
         if not provider or not model:
             continue
+        # A stall carries no provider error code at all, so a rung gated on one is never usable
+        # here: skip it and let the next unkeyed entry (or the deterministic route) be the retry.
+        from agent.chat_completion_helpers import rung_allowed
+        if not rung_allowed(entry, None):
+            codes = entry.get("only_on_provider_codes")
+            logger.info("Compression fallback_chain[%d](%s) gated (needs %s, saw None)",
+                        index, provider, ",".join(str(c) for c in codes) if isinstance(codes, (list, tuple, set)) else codes)
+            continue
         try:
             api_key = _fallback_entry_api_key(entry)
         except Exception:

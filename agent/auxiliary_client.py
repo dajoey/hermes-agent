@@ -4021,9 +4021,12 @@ async def _call_fallback_candidate_async(
 def _try_payment_fallback(
     failed_provider: str, task: str | None = None, reason: str = "payment error", *,
     failed_base_url: str = "", failure_scope: Any = None, main_runtime: Optional[dict[str, Any]] = None, skip_lanes=(),
+    failure_code: Optional[str] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Try the auto-detection chain after a payment/credit or connection error, skipping the failed
-    provider (and the main-provider path when it maps to the same backend) and the walk's ``skip_lanes``."""
+    provider (and the main-provider path when it maps to the same backend) and the walk's ``skip_lanes``.
+    ``failure_code`` keeps the discovery chain off the paid balance provider unless the plan itself said
+    it was exhausted (``_paid_route_allowed``)."""
     skip = failed_provider.lower().strip()
     # The SESSION's provider decides whether discovery is allowed: a live `/model xai-oauth` session
     # over a persisted ``provider: auto`` is a selection, so the disk value alone is not the answer.
@@ -4039,6 +4042,9 @@ def _try_payment_fallback(
     tried = []
     for label, try_fn in _get_provider_chain():
         candidate_base_url = _custom_health_base_url(label)
+        if not _paid_route_allowed(label, failure_code):
+            tried.append(f"{label} (gated)")
+            continue
         if (not failed_base_url and label in skip_chain_labels) or skip_backend(
                 label, None, candidate_base_url):
             continue
@@ -4085,12 +4091,20 @@ def _failed_backend_skip(
 def _try_main_agent_model_fallback(
     failed_provider: str, task: str | None = None, reason: str = "error",
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None,
+    failure_code: Optional[str] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
     ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
-    so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
+    so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "").
+
+    A main provider that IS the paid balance provider is taken only on the plan's own exhausted code
+    (``_paid_route_allowed``), so a dead auxiliary request cannot quietly spend the balance."""
     main_provider = (_read_main_provider() or "").strip()
     main_model = (_read_main_model() or "").strip()
+    if not _paid_route_allowed(main_provider, failure_code):
+        logger.info("Auxiliary %s: main agent provider %s is the paid balance and the plan said %s, not falling back",
+                    task or "call", main_provider, failure_code)
+        return None, None, ""
     if main_provider.lower() == "moa":
         # MoA virtual provider: fall back to the preset's aggregator (the acting model).
         _agg_provider, _agg_model = _resolve_moa_aggregator(main_model)
@@ -4178,13 +4192,43 @@ def _context_too_small(
     return f"{label} (context too small: {fb_ctx}<{min_ctx})"
 
 
+def _paid_route_allowed(provider: Any, failure_code: Any) -> bool:
+    """Whether a route that resolves to the paid balance provider may be taken for this failure.
+
+    The discovery walk and the main-agent-model net pick providers by label, not from a chain entry,
+    so they cannot use ``rung_allowed``; this is the same rule for them. Every provider except
+    ``zai-balance`` is unaffected, and the paid one needs the plan's own exhausted code.
+    """
+    if str(provider or "").strip().lower() != "zai-balance":
+        return True
+    from agent.chat_completion_helpers import BALANCE_UNLOCK_CODE
+    return failure_code is not None and str(failure_code).strip() == BALANCE_UNLOCK_CODE
+
+
+def _gate_keyed_rung(entry: dict, task: Optional[str], label: str, failure_code: Any) -> bool:
+    """True when this chain entry is gated for ``failure_code`` (and logs it). One implementation for
+    both auxiliary walkers, so the two cannot drift."""
+    from agent.chat_completion_helpers import rung_allowed
+    if rung_allowed(entry, failure_code):
+        return False
+    codes = entry.get("only_on_provider_codes")
+    listed = codes if isinstance(codes, (list, tuple, set)) else [codes]
+    logger.info("Auxiliary %s: fallback %s gated (needs %s, saw %s)",
+                task or "call", label, ",".join(str(c) for c in listed), failure_code)
+    return True
+
+
 def _try_configured_fallback_chain(
     task: str, failed_provider: str, reason: str = "error", failed_model: Optional[str] = None, *,
-    failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(),
+    failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(), failure_code: Optional[str] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Try auxiliary.<task>.fallback_chain entries in order (each needs ``provider``; model/base_url/api_key optional).
     ``failed_model`` scoping per ``_failed_backend_skip`` (sibling models on the same provider still run after a
-    model-scoped failure); this walk's ``skip_lanes`` are passed over. Returns (client, model, label)."""
+    model-scoped failure); this walk's ``skip_lanes`` are passed over. Returns (client, model, label).
+
+    ``failure_code`` is the provider's own error-body code for the failure that started this walk. An
+    entry carrying ``only_on_provider_codes`` is taken only when that code unlocks it; callers that are
+    not following a real failure pass nothing and the keyed rungs are left alone (fail closed)."""
     if not task:
         return None, None, ""
     chain = _get_auxiliary_task_config(task).get("fallback_chain")
@@ -4200,6 +4244,10 @@ def _try_configured_fallback_chain(
         fb_provider = str(entry.get("provider", "")).strip()
         if not fb_provider:
             continue
+        label = f"fallback_chain[{i}]({fb_provider})"
+        if _gate_keyed_rung(entry, task, label, failure_code):
+            tried.append(label + " (gated)")
+            continue
         fb_model_raw = str(entry.get("model", "")).strip()
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
         if skip(fb_provider, fb_model_raw, fb_base_url):
@@ -4209,7 +4257,6 @@ def _try_configured_fallback_chain(
             tried.append(f"fallback_chain[{i}]({fb_provider}) (unhealthy)")
             continue
         fb_model = fb_model_raw or None
-        label = f"fallback_chain[{i}]({fb_provider})"
         try:
             fb_client, resolved_model = _resolve_fallback_entry(entry)
         except Exception:
@@ -4267,10 +4314,14 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
 def _try_main_fallback_chain(
     task: Optional[str], failed_provider: str = "", reason: str = "error", *,
     failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None, skip_lanes=(),
+    failure_code: Optional[str] = None,
 ) -> tuple[Optional[Any], Optional[str], str]:
     """Top-level main-agent fallback chain for a ``provider: auto`` auxiliary call: auto tasks honour the
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
-    ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
+    ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order.
+
+    ``failure_code`` gates an entry carrying ``only_on_provider_codes`` exactly as in
+    ``_try_configured_fallback_chain``; a caller with no real provider code passes nothing."""
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.fallback_config import get_fallback_chain
@@ -4293,6 +4344,9 @@ def _try_main_fallback_chain(
             continue
         fb_norm = fb_provider.lower()
         label = f"fallback_providers[{i}]({fb_provider})"
+        if _gate_keyed_rung(entry, task, label, failure_code):
+            tried.append(label + " (gated)")
+            continue
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
         if fb_norm == "auto" or skip(fb_provider, fb_model, fb_base_url):
             tried.append(f"{label} (skipped)")
@@ -7671,6 +7725,14 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     this request regardless of user intent. An auth error from an explicit provider may only use the
     task's own configured fallback_chain; it never implies an unconfigured provider hop."""
     task, tag, resolved_provider, first_err = route.task, route.tag, route.resolved_provider, failure.error
+    # The provider's own error-body code, if this failure carried one, so the paid balance rung in the
+    # task/main chains is taken only on the plan's exhausted code. Read from the raw exception, since
+    # the classifier keeps its code internal.
+    try:
+        from agent.agent_runtime_helpers import extract_api_error_context
+        _failure_code = (extract_api_error_context(first_err) or {}).get("provider_code")
+    except Exception:
+        _failure_code = None
     is_auto = resolved_provider in {"auto", "", None}
     reason = aux_errors.fallback_label(failure, rung_spent=rung_spent)
     is_capacity_error = reason not in (None, aux_errors.AUTH_ERROR)
@@ -7713,19 +7775,19 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     )
     fb_client, fb_model, fb_label = _try_configured_fallback_chain(
         task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-        failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+        failed_base_url=route.base_info, failure_scope=_chain_failure_scope, failure_code=_failure_code)
     if fb_client is None and is_auto:
         fb_client, fb_model, fb_label = _try_main_fallback_chain(
             task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+            failed_base_url=route.base_info, failure_scope=_chain_failure_scope, failure_code=_failure_code)
         if fb_client is None:
             fb_client, fb_model, fb_label = _try_payment_fallback(
                 resolved_provider, task, reason=reason, failed_base_url=route.base_info,
-                failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
+                failure_scope=_chain_failure_scope, main_runtime=route.main_runtime, failure_code=_failure_code)
     elif fb_client is None and not explicit_auth_with_task_chain:
         fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
             resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope)
+            failed_base_url=route.base_info, failure_scope=_chain_failure_scope, failure_code=_failure_code)
     # Ordered walk: a candidate that returns None was quarantined (dead credential or a capacity error such as
     # a quota 429), so re-walking the CONFIGURED chains first lands on the next entry, then discovery where the
     # selection policy allows it (#106367). The selectors pass over tried lanes, so an entry whose refresh moved

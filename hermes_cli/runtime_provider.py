@@ -1372,6 +1372,14 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
             model = (entry.get("model") or "").strip()
             if not provider or not model:
                 continue
+            # Resolution time is not a provider failure: there is no error code to unlock a rung that
+            # is gated on one, so such an entry is passed over (the paid balance rung is not a
+            # substitute for a credential the primary is missing).
+            from agent.chat_completion_helpers import rung_allowed
+            if not rung_allowed(entry, None):
+                logger.info("Fallback entry %s/%s is gated on a provider code and was skipped at resolution time",
+                            provider, model)
+                continue
             try:
                 runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(entry))
             except AuthError as fb_exc:

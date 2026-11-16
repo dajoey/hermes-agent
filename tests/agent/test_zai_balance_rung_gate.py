@@ -269,8 +269,144 @@ def test_agent_has_pending_fallback_uses_the_same_predicate():
 
 
 # --------------------------------------------------------------------------
-# config loading keeps the key (opt-in, unknown to Hermes' own schema)
+# auxiliary walkers (16 of the 17 rungs of an ordinary profile)
 # --------------------------------------------------------------------------
+
+@pytest.fixture()
+def aux_env(monkeypatch):
+    """A configured auxiliary fallback_chain, with entry resolution stubbed out."""
+    from agent import auxiliary_client as aux
+    monkeypatch.setattr(aux, "_task_minimum_context_length", lambda task: 0)
+    monkeypatch.setattr(aux, "_is_provider_unhealthy", lambda *a, **k: False)
+    monkeypatch.setattr(aux, "_context_too_small", lambda *a, **k: None)
+    monkeypatch.setattr(aux, "_resolve_fallback_entry",
+                        lambda entry: (SimpleNamespace(base_url=entry.get("base_url") or ""), entry.get("model")))
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config",
+                        lambda task: {"fallback_chain": list(_AUX_CHAIN)})
+    return aux
+
+
+_AUX_CHAIN = [BALANCE_ENTRY]
+
+
+def _aux_chain(monkeypatch, aux, entries):
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config",
+                        lambda task: {"fallback_chain": list(entries)})
+
+
+def test_aux_walker_takes_the_rung_only_on_1310(aux_env, monkeypatch):
+    """(e) 1310 selects the rung; 1308, a connection error and no code all skip it."""
+    aux = aux_env
+    client, model, label = aux._try_configured_fallback_chain(
+        "compression", "anthropic", failure_code="1310")
+    assert client is not None and label == "fallback_chain[0](zai-balance)"
+    for code in ("1308", "1302", None):
+        _aux_chain(monkeypatch, aux, _AUX_CHAIN)
+        client, model, label = aux._try_configured_fallback_chain(
+            "compression", "anthropic", failure_code=code)
+        assert (client, model, label) == (None, None, ""), f"code {code!r} must not take the paid rung"
+    # An entry with no key is unaffected by a missing code.
+    _aux_chain(monkeypatch, aux, [PLAN_ENTRY])
+    client, model, label = aux._try_configured_fallback_chain("compression", "anthropic", failure_code=None)
+    assert label == "fallback_chain[0](zai)"
+
+
+def test_aux_main_chain_walker_is_gated_too(aux_env, monkeypatch):
+    """The main-chain aux walker (provider: auto) uses the same rule."""
+    aux = aux_env
+    import hermes_cli.config as hcc
+    import hermes_cli.fallback_config as hfc
+    monkeypatch.setattr(hfc, "get_fallback_chain", lambda cfg: [dict(BALANCE_ENTRY)])
+    monkeypatch.setattr(hcc, "load_config_readonly", dict)
+    assert aux._try_main_fallback_chain("compression", "anthropic", failure_code="1308") == (None, None, "")
+    client, _model, label = aux._try_main_fallback_chain("compression", "anthropic", failure_code="1310")
+    assert client is not None and label == "zai-balance"   # the walker labels by provider
+
+
+def test_payment_fallback_never_reaches_the_paid_route_without_1310(monkeypatch):
+    """(j) the discovery walk picks providers by label, so it needs its own copy of the rule."""
+    from agent import auxiliary_client as aux
+    monkeypatch.setattr(aux, "_read_main_provider", lambda: "auto")
+    monkeypatch.setattr(aux, "_discovery_chain_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(aux, "_custom_health_base_url", lambda *a, **k: "")
+    monkeypatch.setattr(aux, "_is_provider_unhealthy", lambda *a, **k: False)
+    monkeypatch.setattr(aux, "_get_provider_chain",
+                        lambda: [("zai-balance", lambda: (SimpleNamespace(base_url=""), "glm-5.3-flash"))])
+
+    assert aux._try_payment_fallback("anthropic", "compression", failure_code=None) == (None, None, "")
+    assert aux._try_payment_fallback("anthropic", "compression", failure_code="1308") == (None, None, "")
+    _client, model, label = aux._try_payment_fallback("anthropic", "compression", failure_code="1310")
+    assert label == "zai-balance" and model == "glm-5.3-flash"
+
+
+def test_main_agent_model_fallback_never_reaches_the_paid_route_without_1310(monkeypatch):
+    """(j) same for the main-agent-model net."""
+    from agent import auxiliary_client as aux
+    monkeypatch.setattr(aux, "_read_main_provider", lambda: "zai-balance")
+    monkeypatch.setattr(aux, "_read_main_model", lambda: "glm-5.3-flash")
+    monkeypatch.setattr(aux, "_custom_health_base_url", lambda *a, **k: "")
+    monkeypatch.setattr(aux, "_is_provider_unhealthy", lambda *a, **k: False)
+    monkeypatch.setattr(aux, "resolve_provider_client",
+                        lambda provider=None, model=None: (SimpleNamespace(base_url=""), model))
+
+    assert aux._try_main_agent_model_fallback("anthropic", "compression", failure_code=None) == (None, None, "")
+    assert aux._try_main_agent_model_fallback("anthropic", "compression", failure_code="1308") == (None, None, "")
+    client, model, _label = aux._try_main_agent_model_fallback("anthropic", "compression", failure_code="1310")
+    assert client is not None and model == "glm-5.3-flash"
+
+
+# --------------------------------------------------------------------------
+# compression stall retry: a stall carries no code, so a keyed rung is never usable
+# --------------------------------------------------------------------------
+
+def test_compression_stall_skips_the_paid_rung(monkeypatch):
+    """(m) chain [[paid]] resolves no route; with an unkeyed rung ahead, that rung is used."""
+    from agent import auxiliary_client as aux
+    from agent import conversation_compression as cc
+    monkeypatch.setattr(aux, "_fallback_entry_api_key", lambda entry: None)
+
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config",
+                        lambda task: {"fallback_chain": [dict(BALANCE_ENTRY)]})
+    assert cc.resolve_compression_fallback_route() is None
+
+    monkeypatch.setattr(aux, "_get_auxiliary_task_config",
+                        lambda task: {"fallback_chain": [dict(PLAN_ENTRY), dict(BALANCE_ENTRY)]})
+    route = cc.resolve_compression_fallback_route()
+    assert route is not None and route["label"] == "fallback_chain[0](zai)"
+
+
+# --------------------------------------------------------------------------
+# init-time walker
+# --------------------------------------------------------------------------
+
+def test_init_time_walker_never_takes_a_gated_rung(monkeypatch):
+    """(g) resolution time has no provider failure, so a keyed rung cannot be unlocked."""
+    from hermes_cli import runtime_provider as rp
+    from hermes_cli.auth import AuthError
+    from hermes_cli import fallback_config as hfc
+
+    calls = []
+    state = {"raise_primary": True}
+
+    def _resolve(requested=None, target_model=None, explicit_base_url=None, explicit_api_key=None, **kw):
+        calls.append(requested)
+        if state["raise_primary"]:
+            state["raise_primary"] = False
+            raise AuthError("no credentials for the primary")
+        return {"provider": "zai-balance", "model": "glm-5.3-flash", "api_key": "x", "base_url": ""}
+
+    monkeypatch.setattr(rp, "resolve_runtime_provider", _resolve)
+    monkeypatch.setattr(hfc, "get_fallback_chain", lambda cfg: [dict(BALANCE_ENTRY)])
+    with pytest.raises(AuthError):
+        rp.resolve_runtime_with_fallback({})
+    assert len(calls) == 1, "a gated rung must not be resolved at init time"
+
+    state["raise_primary"] = True
+    monkeypatch.setattr(hfc, "get_fallback_chain", lambda cfg: [dict(PLAN_ENTRY)])
+    runtime, _entry = rp.resolve_runtime_with_fallback({})
+    assert runtime["provider"] == "zai-balance"
+    assert len(calls) == 3, "the unkeyed rung must still be resolved"
+
 
 def test_unknown_entry_key_survives_config_loading():
     """(i) the chain entry keeps only_on_provider_codes, and it still gates."""
