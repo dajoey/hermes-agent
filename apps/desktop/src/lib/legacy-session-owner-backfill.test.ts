@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { DesktopConnectionConfig } from '@/global'
+
 import { resolveLegacyOwnerBackfillScope } from './session-owner-stamp'
+
+const ATTEMPTED_STORAGE_KEY = 'hermes.legacy-owner-backfill.attempted'
 
 const api = vi.fn<(request: unknown) => Promise<unknown>>()
 
@@ -13,13 +17,54 @@ vi.mock('@/store/connection-registry-state', () => ({
   hasRegistryTopology: () => true
 }))
 
+function mockWindowConnectionConfig(getConnectionConfig: unknown): void {
+  ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = { getConnectionConfig }
+}
+
+function clearWindowConnectionConfig(): void {
+  delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+}
+
+function remoteOauthConfig(connected: boolean): DesktopConnectionConfig {
+  return {
+    cloudOrg: '',
+    envOverride: false,
+    mode: 'remote',
+    profile: null,
+    remoteAuthMode: 'oauth',
+    remoteOauthConnected: connected,
+    remoteTokenPlainText: false,
+    remoteTokenPreview: null,
+    remoteTokenSet: connected,
+    remoteUrl: 'https://gateway.example',
+    secureTokenStorage: false,
+    sshHost: '',
+    sshKeyPath: '',
+    sshPort: null,
+    sshRemoteHermesPath: '',
+    sshRemoteProfile: '',
+    sshUser: ''
+  }
+}
+
+const maintenance409 = new Error(
+  "Error invoking remote method 'hermes:api': Error: 409: " +
+    '{"detail":"Exclusive maintenance refused: Gateway runtime already owns profile /x"}'
+)
+
+interface OwnerBackfillModule {
+  maybeBackfillLegacySessionOwners: () => Promise<void>
+  resetLegacyOwnerBackfillAttempts: () => void
+}
+
+async function importModule(): Promise<OwnerBackfillModule> {
+  return import('./legacy-session-owner-backfill')
+}
+
 async function enumerateTwice(): Promise<number> {
-  const { maybeBackfillLegacySessionOwners } = await import('./legacy-session-owner-backfill')
-  maybeBackfillLegacySessionOwners()
-  await Promise.resolve()
-  await Promise.resolve()
-  maybeBackfillLegacySessionOwners()
-  await Promise.resolve()
+  const { maybeBackfillLegacySessionOwners } = await importModule()
+  await maybeBackfillLegacySessionOwners()
+  await maybeBackfillLegacySessionOwners()
 
   return api.mock.calls.length
 }
@@ -27,23 +72,88 @@ async function enumerateTwice(): Promise<number> {
 describe('maybeBackfillLegacySessionOwners (one-shot per scope)', () => {
   beforeEach(async () => {
     api.mockReset()
-    const { resetLegacyOwnerBackfillAttempts } = await import('./legacy-session-owner-backfill')
+    clearWindowConnectionConfig()
+    localStorage.removeItem(ATTEMPTED_STORAGE_KEY)
+    const { resetLegacyOwnerBackfillAttempts } = await importModule()
     resetLegacyOwnerBackfillAttempts()
   })
 
   it('treats the owning gateway\'s 409 maintenance refusal as terminal, like version skew', async () => {
     // The gateway answers 409 for as long as it owns the profile: re-arming here is a request
     // storm the backend will keep refusing. Reported and verified by @ahrazzle (#106742).
-    api.mockRejectedValue(new Error(
-      "Error invoking remote method 'hermes:api': Error: 409: " +
-      '{"detail":"Exclusive maintenance refused: Gateway runtime already owns profile /x"}'
-    ))
+    api.mockRejectedValue(maintenance409)
     expect(await enumerateTwice()).toBe(1)
+  })
+
+  it('persists the terminal scope across a renderer reload (fresh module evaluation)', async () => {
+    // The attempted marker used to live in a module-level Set, so every reload
+    // re-probed scopes the backend had already answered 409 — the every-10s
+    // "session write refused" spam. A fresh module evaluation must re-seed the
+    // marker from storage instead of re-arming it.
+    api.mockRejectedValue(maintenance409)
+    const first = await importModule()
+    await first.maybeBackfillLegacySessionOwners()
+    expect(api).toHaveBeenCalledTimes(1)
+
+    vi.resetModules()
+    api.mockClear()
+    const fresh = await importModule()
+    await fresh.maybeBackfillLegacySessionOwners()
+    expect(api).toHaveBeenCalledTimes(0)
+  })
+
+  it('writes the attempted marker to localStorage when the backend refuses with 409', async () => {
+    api.mockRejectedValue(maintenance409)
+    const { maybeBackfillLegacySessionOwners } = await importModule()
+    await maybeBackfillLegacySessionOwners()
+
+    const persisted: Record<string, number> = JSON.parse(
+      localStorage.getItem(ATTEMPTED_STORAGE_KEY) ?? '{}'
+    )
+
+    expect(Object.keys(persisted)).toContain('gw-b::')
   })
 
   it('re-arms the scope after a transient failure so the next enumeration retries', async () => {
     api.mockRejectedValue(new Error('503: {"detail":"storage_unavailable"}'))
     expect(await enumerateTwice()).toBe(2)
+  })
+
+  it('never posts the backfill from an unsigned-in remote-OAuth window', async () => {
+    // The omasky window state: remote gateway over OAuth, session not live.
+    // The renderer cycles toward sign-in re-arm the attempted markers on every
+    // reload, so letting it post owner-backfill produces endless maintenance
+    // refusals on the backend. Suppressed WITHOUT marking the scope, so the
+    // backfill still fires once the user actually signs in.
+    mockWindowConnectionConfig(async () => remoteOauthConfig(false))
+    expect(await enumerateTwice()).toBe(0)
+
+    // ...and the suppressed scope stays fresh: a signed-in window posts once.
+
+    mockWindowConnectionConfig(async () => remoteOauthConfig(true))
+    const { maybeBackfillLegacySessionOwners } = await importModule()
+    api.mockResolvedValue({ ok: true, profile: '', stamped: 0 })
+    await maybeBackfillLegacySessionOwners()
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
+  it('posts the backfill from a signed-in remote-OAuth window', async () => {
+    mockWindowConnectionConfig(async () => remoteOauthConfig(true))
+    api.mockResolvedValue({ ok: true, profile: '', stamped: 0 })
+    expect(await enumerateTwice()).toBe(1)
+  })
+
+  it('posts the backfill when no window connection config is available (webapp surface)', async () => {
+    api.mockResolvedValue({ ok: true, profile: '', stamped: 0 })
+    expect(await enumerateTwice()).toBe(1)
+  })
+
+  it('posts the backfill when the config probe fails (fail open to existing behaviour)', async () => {
+    mockWindowConnectionConfig(async () => {
+      throw new Error('ipc unavailable')
+    })
+    api.mockResolvedValue({ ok: true, profile: '', stamped: 0 })
+    expect(await enumerateTwice()).toBe(1)
   })
 })
 

@@ -87,7 +87,7 @@ function stampActiveConnectionOwner(sessions: SessionInfo[]): SessionInfo[] {
   // registry topology triggers the one-shot server-side owner backfill for
   // the serving store when its owner is a single match. Fire-and-forget;
   // idempotent server-side; never blocks or fails the list that triggered it.
-  maybeBackfillLegacySessionOwners()
+  void maybeBackfillLegacySessionOwners()
 
   return stampRowsWithOwningConnection(sessions, getApiRequestConnection())
 }
