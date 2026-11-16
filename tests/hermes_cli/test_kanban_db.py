@@ -469,6 +469,369 @@ def test_respawn_guard_defers_rate_limited_within_cooldown(
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
+# ---------------------------------------------------------------------------
+# Respawn guard vs. a stale quota-wall stamp (#119070)
+#
+# ``tasks.last_failure_error`` is one column shared by every failure kind, so a
+# stamp an old ``rate_limited`` run left behind must stop holding the card once a
+# LATER run closed as a handoff, a completion or a reclaim: the newest closed run
+# is what the guard may reason about, not the stamped one. Only the writers that
+# go through ``_record_task_failure`` (``spawn_failed``, ``timed_out``,
+# ``gave_up``, plus the stale-heartbeat reclaim) can leave a stamp that still
+# describes the run it came from; ``crashed`` stays excluded either way because
+# its stamp carries the worker's own output, which may contain auth words
+# (#117097).
+# ---------------------------------------------------------------------------
+
+# The exact text a ``rate_limited`` requeue stamps (kanban_db_dispatch.py:1127).
+RATE_LIMIT_STAMP = "pid 1 exited rate-limited (quota wall) — requeued without counting a failure"
+
+# Every outcome the board writes into ``task_runs.outcome`` today. Pinned by
+# ``test_guard_outcome_vocabulary_is_pinned``: a new one is a decision about the
+# guard (``_GUARD_FAILURE_OUTCOMES``), never a silent hole in it.
+KNOWN_OUTCOMES = frozenset({
+    "blocked", "changes_requested", "completed", "crashed", "deferred", "gave_up",
+    "rate_limited", "reclaimed", "review_requested", "scheduled", "spawn_failed",
+    "stale", "timed_out",
+})
+
+# Outcomes whose writer rewrites ``last_failure_error`` for the run it closes.
+STAMP_WRITING_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up"})
+
+
+def _stamp_task(conn, task_id, text=RATE_LIMIT_STAMP):
+    conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", (text, task_id))
+    conn.commit()
+
+
+def _close_run(conn, task_id, outcome, *, ended_at, metadata=None):
+    """Open a run through ``claim_task`` and close it with *outcome*, written
+    directly (not through ``_record_task_failure``) so the test chooses which
+    outcome the guard sees as the latest closed one. Leaves the card ``ready``."""
+    run_status = {
+        "completed": "done", "review_requested": "review", "reclaimed": "reclaimed",
+        "stale": "stale", "rate_limited": "rate_limited",
+    }.get(outcome, "failed")
+    kb.claim_task(conn, task_id)
+    run_id = kb.get_task(conn, task_id).current_run_id
+    conn.execute(
+        "UPDATE task_runs SET outcome=?, status=?, ended_at=?, metadata=? WHERE id=?",
+        (outcome, run_status, ended_at,
+         None if metadata is None else json.dumps(metadata), run_id),
+    )
+    conn.execute(
+        "UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, "
+        "claim_expires=NULL, worker_pid=NULL WHERE id=?",
+        (task_id,),
+    )
+    conn.commit()
+    return run_id
+
+
+def _guard_events(conn, task_id):
+    return conn.execute(
+        "SELECT payload, run_id FROM task_events WHERE task_id=? AND kind='respawn_guarded' "
+        "ORDER BY created_at DESC, id DESC",
+        (task_id,),
+    ).fetchall()
+
+
+def test_stale_rate_limit_stamp_does_not_hold_a_review_handoff(kanban_home, monkeypatch):
+    """#119070: a quota wall on an EARLIER run must not park the card's later
+    review handoff. ``request_review`` deliberately keeps the failure state
+    (upstream 917c27d4a5), so the guard — not the handoff — has to stop treating
+    the stamp as current."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="walled then reviewed", assignee="alice")
+        _close_run(conn, tid, "rate_limited", ended_at=now - 100)
+        _stamp_task(conn, tid)
+
+        # The retry that got through, and handed off for review (ended_at = now,
+        # later than the wall's now-100).
+        claim = kb.claim_task(conn, tid)
+        assert claim is not None
+        assert kb.request_review(
+            conn, tid, summary="ready for review", reviewer="rev",
+            expected_run_id=claim.current_run_id,
+        )
+        conn.commit()
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "review"
+        assert "rate-limited" in (task.last_failure_error or ""), "the stamp is still stored"
+
+        assert kbd.check_respawn_guard(conn, tid, lane="review") is None
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+@pytest.mark.parametrize(
+    "outcome", sorted(KNOWN_OUTCOMES - STAMP_WRITING_OUTCOMES - {"rate_limited"}))
+def test_stale_rate_limit_stamp_holds_only_while_the_latest_run_is_the_wall(
+    kanban_home, monkeypatch, outcome,
+):
+    """A later run that is not itself a stamp-writing failure supersedes the quota
+    wall: the guard must not keep answering ``blocker_auth`` for it. ``crashed``
+    already passed before the fix (the exclusion at the ``blocker_auth`` branch)
+    and acts as a pin; ``completed`` inside the 1 h window answers
+    ``recent_success`` by design, which is a guard reason — just not this one."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title=f"stale stamp then {outcome}", assignee="alice")
+        _close_run(conn, tid, "rate_limited", ended_at=now - 100)
+        _stamp_task(conn, tid)
+        _close_run(conn, tid, outcome, ended_at=now - 10)
+        assert "rate-limited" in (kb.get_task(conn, tid).last_failure_error or "")
+
+        assert kbd.check_respawn_guard(conn, tid, lane="review") is None
+        assert kbd.check_respawn_guard(conn, tid) != "blocker_auth"
+
+
+@pytest.mark.parametrize("lane", ["ready", "review"])
+@pytest.mark.parametrize(
+    "outcome, error_text",
+    [
+        ("spawn_failed", "401 auth failed"),
+        ("timed_out", "quota exceeded"),
+        ("gave_up", "429 Too Many Requests: rate limit exceeded"),
+    ],
+)
+def test_failure_run_still_guards_both_lanes(kanban_home, monkeypatch, lane, outcome, error_text):
+    """Pins: a stamp the LATEST closed run wrote, on an outcome whose writer keeps
+    the stamp current, still parks the card in either lane — this is the behavior
+    the guard exists for and the fix must not weaken."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title=f"{outcome} guard", assignee="alice")
+        _close_run(conn, tid, outcome, ended_at=now - 10)
+        _stamp_task(conn, tid, error_text)
+        assert kbd.check_respawn_guard(conn, tid, lane=lane) == "blocker_auth"
+
+
+@pytest.mark.parametrize("lane", ["ready", "review"])
+def test_failure_stamp_guards_a_card_with_no_closed_run(kanban_home, monkeypatch, lane):
+    """With no run to compare against, the stamp is the only evidence there is:
+    a quota/auth text still parks the card (today's behavior, kept), and an
+    unrelated text still does not."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    monkeypatch.setattr(_kb.time, "time", lambda: 5_000_000)
+
+    with kbc.connect() as conn:
+        matching = kb.create_task(conn, title="stamp only", assignee="alice")
+        _stamp_task(conn, matching, "401 auth failed")
+        assert kbd.check_respawn_guard(conn, matching, lane=lane) == "blocker_auth"
+
+        unrelated = kb.create_task(conn, title="stamp unrelated to auth", assignee="alice")
+        _stamp_task(conn, unrelated, "workspace: no such directory")
+        assert kbd.check_respawn_guard(conn, unrelated, lane=lane) is None
+
+
+@pytest.mark.parametrize("lane", ["ready", "review"])
+def test_rate_limited_run_still_cools_down_in_both_lanes(kanban_home, monkeypatch, lane):
+    """The 5-minute cooldown probe survives the fix: a ``rate_limited`` latest run
+    inside the window answers the cooldown reason, never ``blocker_auth``."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="cooling", assignee="alice")
+        _close_run(conn, tid, "rate_limited", ended_at=now - 10)
+        _stamp_task(conn, tid)
+        assert kbd.check_respawn_guard(conn, tid, lane=lane) == "rate_limit_cooldown"
+
+
+def test_guard_outcome_vocabulary_is_pinned():
+    """A new ``task_runs.outcome`` value is a decision about the guard, not a
+    detail: the AST scan below finds every outcome literal the board can write —
+    an ``outcome=`` keyword of any call, the ``_DeadWorker.run_outcome`` property,
+    and SQL write literals of the form ``SET ... outcome = '<name>'`` (reads, such
+    as ``AND outcome = 'completed'`` filters, are not vocabulary) — and fails on
+    one that is not in ``KNOWN_OUTCOMES``. Add it here AND decide its place in
+    ``_GUARD_FAILURE_OUTCOMES``."""
+    import ast
+    import re
+
+    repo_root = Path(kbd.__file__).resolve().parents[1]
+    targets = [
+        *sorted((repo_root / "hermes_cli").glob("kanban_db*.py")),
+        repo_root / "hermes_cli" / "kanban_swarm.py",
+        repo_root / "agent" / "turn_finalizer.py",
+        repo_root / "hermes_cli" / "kanban_transfer.py",
+        repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py",
+    ]
+    kwarg_outcome = re.compile(r"^outcome$")
+    sql_write_outcome = re.compile(r"\boutcome\s*=\s*'([A-Za-z_]+)'")
+    sql_write_coalesce = re.compile(r"COALESCE\(\s*outcome\s*,\s*'([A-Za-z_]+)'\s*\)")
+    found: dict[str, set[str]] = {}
+
+    def record(outcome: str, where: str) -> None:
+        found.setdefault(outcome, set()).add(where)
+
+    for path in targets:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = str(path.relative_to(repo_root))
+        for node in ast.walk(tree):
+            # Every ``outcome="<literal>"`` keyword argument (the writers).
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg and kwarg_outcome.match(kw.arg) and isinstance(kw.value, ast.Constant) \
+                            and isinstance(kw.value.value, str):
+                        record(kw.value.value, f"{rel}:{node.lineno}")
+                # SQL write literals: only inside an ``execute``-style call, and only
+                # when the statement really writes (a SET) — the guard also reads
+                # ``outcome`` in filters, which are not part of the vocabulary.
+                if isinstance(node.func, ast.Attribute) and node.func.attr in {"execute", "executemany"}:
+                    sql = " ".join(
+                        n.value for n in ast.walk(node)
+                        if isinstance(n, ast.Constant) and isinstance(n.value, str))
+                    if re.search(r"\bSET\b", sql, re.IGNORECASE):
+                        for match in sql_write_outcome.finditer(sql):
+                            record(match.group(1), f"{rel}:{node.lineno} (sql)")
+                        for match in sql_write_coalesce.finditer(sql):
+                            record(match.group(1), f"{rel}:{node.lineno} (sql default)")
+            # ``_DeadWorker.run_outcome``: a conditional of literals, invisible to
+            # the keyword scan.
+            if isinstance(node, ast.FunctionDef) and node.name == "run_outcome":
+                for inner in ast.walk(node):
+                    if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
+                        record(inner.value, f"{rel}:{inner.lineno} (run_outcome)")
+
+    unknown = sorted(outcome for outcome in found if outcome not in KNOWN_OUTCOMES)
+    assert not unknown, (
+        "new task_runs outcome literal(s) the respawn guard does not know about: "
+        + ", ".join(f"{outcome} ({', '.join(sorted(found[outcome]))})" for outcome in unknown)
+        + " — add each to KNOWN_OUTCOMES and decide whether it may hold a stale stamp")
+    # The scan itself must not be vacuous: the outcomes the guard branches on, and
+    # the crash exclusion, are all still found in the source.
+    assert {"spawn_failed", "timed_out", "gave_up", "crashed", "rate_limited"} <= set(found)
+    # And KNOWN_OUTCOMES is the decision list, not a place to silence the scan.
+    assert KNOWN_OUTCOMES == frozenset({
+        "blocked", "changes_requested", "completed", "crashed", "deferred", "gave_up",
+        "rate_limited", "reclaimed", "review_requested", "scheduled", "spawn_failed",
+        "stale", "timed_out",
+    })
+
+
+def test_respawn_guard_event_written_once_per_transition(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
+    """One ``respawn_guarded`` row per (reason, latest run) transition. A card
+    held by the cooldown used to write a row every 20 s tick — about 180 an hour
+    of pure noise on a 5-minute cooldown. The tick result still reports the guard
+    every tick (that is the operator's signal); only the event row is deduped."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    # The host's own RAM is not the contract under test: "critical" pressure stops
+    # the lane before the guard runs at all, "elevated" caps it, and either would
+    # make this test measure the machine instead of the dedupe.
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda *args, **kwargs: "ok")
+
+    spawns: list[str] = []
+
+    def spawn(task, workspace, board=None):
+        spawns.append(task.id)
+        return 4321
+
+    now = int(time.time())
+
+    def tick(tid):
+        res = kbd.dispatch_once(conn, spawn_fn=spawn)
+        assert tid in [task for task, _reason in res.respawn_guarded], "reported every tick"
+        return res
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="once per transition", assignee="alice")
+        _close_run(conn, tid, "rate_limited", ended_at=now - 10)
+        _stamp_task(conn, tid)
+
+        tick(tid)
+        tick(tid)
+        tick(tid)
+        assert len(_guard_events(conn, tid)) == 1
+
+        # An unrelated event between ticks does not defeat the dedupe (it must be
+        # matched on kind and on the parsed fields, not on "newest event").
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "worker_bound", {"pid": 1})
+        tick(tid)
+        assert len(_guard_events(conn, tid)) == 1
+
+        # A NEW rate_limited run that closed later (still inside the cooldown) is a
+        # new transition: one more row.
+        _close_run(conn, tid, "rate_limited", ended_at=now - 5)
+        _stamp_task(conn, tid)
+        tick(tid)
+        assert len(_guard_events(conn, tid)) == 2
+
+        # A newer infrastructure spawn failure changes the reason as well.
+        _close_run(conn, tid, "spawn_failed", ended_at=now - 2, metadata={"infrastructure": True})
+        _stamp_task(conn, tid)
+        res = tick(tid)
+        assert (tid, "infrastructure_cooldown") in res.respawn_guarded
+        assert len(_guard_events(conn, tid)) == 3
+
+        # Guard rows written before the run_id column: the first tick may add ONE
+        # (the stored row cannot name the run), and the next must not.
+        legacy = kb.create_task(conn, title="legacy guard rows", assignee="alice")
+        _close_run(conn, legacy, "rate_limited", ended_at=now - 10)
+        _stamp_task(conn, legacy)
+        with kb.write_txn(conn):
+            kb._append_event(conn, legacy, "respawn_guarded", {"reason": "rate_limit_cooldown"})
+        assert _guard_events(conn, legacy)[0]["run_id"] is None
+        tick(legacy)
+        tick(legacy)
+        assert len(_guard_events(conn, legacy)) == 2
+        assert not spawns
+
+
+def test_rate_limited_card_spawns_after_cooldown(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
+    """Past the cooldown the card is claimed and spawned again — the dedupe must
+    not turn the guard into a permanent hold."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda *args, **kwargs: "ok")
+
+    spawned: list[str] = []
+
+    def spawn(task, workspace, board=None):
+        spawned.append(task.id)
+        return 777
+
+    now = int(time.time())
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="cooled down", assignee="alice")
+        _close_run(conn, tid, "rate_limited", ended_at=now - 330)
+        _stamp_task(conn, tid)
+
+        res = kbd.dispatch_once(conn, spawn_fn=spawn)
+        assert tid in [task[0] for task in res.spawned]
+        assert tid not in [task for task, _reason in res.respawn_guarded]
+        task = kb.get_task(conn, tid)
+        assert task.status == "running"
+        assert task.current_run_id is not None
+        assert spawned == [tid]
+
+
 @pytest.mark.parametrize(
     "error_text, expected",
     [

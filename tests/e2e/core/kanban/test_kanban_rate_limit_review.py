@@ -48,11 +48,9 @@ RATE_LIMIT_EXIT_CODE = 75  # KANBAN_RATE_LIMIT_EXIT_CODE — documented worker e
 MAX_TICKS = 6  # a healthy rate-limited card is done on tick 3; the rest prove "forever"
 
 # Scenario -> (pattern, reason) for ``known_gate``; it only matches ``ReviewerNeverSpawned``.
-KNOWN: dict[str, tuple[str, str]] = {
-    "rate_limited_then_review": (
-        r"reviewer attempts=0, respawn_guarded=\[[^\]]*'blocker_auth'",
-        "#119070 stale rate-limit stamp parks the review handoff as blocker_auth"),
-}
+# The #119070 entry (a stale rate-limit stamp parking the review handoff as ``blocker_auth``)
+# is gone with the local guard fix: the cell must now pass on its own.
+KNOWN: dict[str, tuple[str, str]] = {}
 
 
 class ReviewerNeverSpawned(AssertionError):

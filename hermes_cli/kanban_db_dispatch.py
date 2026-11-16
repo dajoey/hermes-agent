@@ -69,6 +69,15 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The outcomes whose writer keeps ``tasks.last_failure_error`` in step with the
+# run it closes: ``_record_task_failure`` for ``spawn_failed`` / ``timed_out`` /
+# ``gave_up``, plus the stale-heartbeat reclaim. A quota/auth stamp may hold a
+# card ONLY while the latest closed run is one of these — a newer run of any
+# other outcome supersedes the stamp's claim to describe the card (#119070), and
+# a plain crash is excluded for its own reason: its persisted text carries the
+# worker's last output, which is context, not a diagnosis (#117097).
+_GUARD_FAILURE_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up"})
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -1652,14 +1661,23 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
-    ready lane only ``"recent_success"`` (completed run within the window, unless
-    a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
-    passes own those.
+    (a quota/auth stamp from a failure run — see below; the breaker still trips
+    eventually), then for the ready lane only ``"recent_success"`` (completed run
+    within the window, unless a re-queue event arrived after it — a deliberate
+    re-run) and ``"active_pr"`` (PR URL in a recent comment; re-spawning risks a
+    duplicate PR — unless a handoff event followed the comment: the named profile
+    must work on that PR). The review lane skips the last two: they are the
+    *inputs* to a review handoff. Stale / dead claim locks are NOT a guard reason
+    — the reclaim passes own those.
+
+    ``last_failure_error`` is one column shared by every failure kind, so it
+    describes the card only while the LATEST closed run is one whose writer
+    rewrites it (``_GUARD_FAILURE_OUTCOMES``; a task with no closed run has
+    nothing to compare against and keeps the stamp's evidence). Any newer run —
+    a review handoff, a completion, ``changes_requested``, a park — supersedes
+    the stamp: the card demonstrably got past the wall, and holding it would keep
+    a healthy card off the board forever (#119070, where four review cards sat
+    behind a stale quota stamp of an earlier run).
     """
     row = conn.execute(
         "SELECT last_failure_error FROM tasks WHERE id = ?",
@@ -1700,13 +1718,21 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
+    # 2. Quota / auth blocker: retrying immediately will not help — but only a
+    #    stamp the LATEST closed run wrote can say that. A newer run of any other
+    #    outcome proves the card moved on (#119070); a plain crash carries the
+    #    worker's last captured output, which is context rather than a diagnosis
+    #    and may contain benign commands such as ``claude auth status`` (#117097).
+    #    With no closed run there is nothing to compare the stamp against, so it
+    #    stands (today's behavior).
     err = _kb._lossy_text(row["last_failure_error"])
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
+    stamp_is_current = latest_outcome is None or latest_outcome in _GUARD_FAILURE_OUTCOMES
+    # crashed never blocks: not in _GUARD_FAILURE_OUTCOMES (#117097 — crash output
+    # is context, not a diagnosis). Infrastructure spawn refusals never block
+    # either (#114720 — the host condition is not the card's), hence the
+    # infrastructure exclusion despite spawn_failed being a failure outcome.
+    if err and stamp_is_current and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
@@ -2200,7 +2226,28 @@ def _dispatch_lane_task(
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                # One row per (reason, latest run) TRANSITION, not one per tick: a
+                # card held by the cooldown for an hour used to write a row every
+                # 20 s (about 180 of pure noise). The newest event of ANY kind is
+                # not the same question, so filter by kind and compare the parsed
+                # fields; the run id travels with the row so a card's history
+                # reads against the attempt the guard was reasoning about. A row
+                # written before ``run_id`` existed cannot name its run, so it
+                # earns one more event and then dedupes like any other.
+                last_guard = conn.execute(
+                    "SELECT payload, run_id FROM task_events WHERE task_id = ? "
+                    "AND kind = 'respawn_guarded' "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                last_run_row = conn.execute(
+                    "SELECT id FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+                    "ORDER BY ended_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                latest_run_id = last_run_row["id"] if last_run_row is not None else None
+                last_reason = (_kb._json_dict(last_guard["payload"]).get("reason")
+                               if last_guard is not None else None)
+                if (last_guard is None or last_reason != guard_reason
+                        or last_guard["run_id"] != latest_run_id):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason},
+                                      run_id=latest_run_id)
         return False
 
     def _count_spawn(name: str) -> None:
