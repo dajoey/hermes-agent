@@ -250,6 +250,36 @@ def retry(fn, max_attempts=3, delay=2):
 
 '''
 
+_SYNTAX_FIX_HINT = (
+    " Most often a shell heredoc (<<'EOF') or multi-line shell text is nested in a "
+    "double-quoted Python string and the quoting collapses. Build the script as a raw "
+    "triple-quoted string (r'''...''') or write it to a file and run it with terminal() "
+    "— never resend the code unchanged."
+)
+
+
+def _preflight_syntax_error(code: str) -> Optional[str]:
+    """Compile-check a cell before kernel dispatch; ``None`` when it compiles. The kernel
+    runner applies no compile flags, so anything failing here would fail there identically —
+    but at the boundary the error names the line, quotes it, and says what usually causes it
+    instead of an opaque hermes_kernel_runner traceback."""
+    try:
+        compile(code, "<cell>", "exec")
+        return None
+    except SyntaxError as exc:
+        lines = code.splitlines()
+        offending = ""
+        if exc.lineno and 1 <= exc.lineno <= len(lines):
+            offending = lines[exc.lineno - 1][:200]
+        return tool_error(
+            f"execute_code: the code does not compile — SyntaxError: {exc.msg} "
+            f"(line {exc.lineno}). The cell was NOT run. Offending line: {offending!r}."
+            + _SYNTAX_FIX_HINT)
+    except ValueError as exc:  # e.g. a NUL byte in the source
+        return tool_error(f"execute_code: the code does not compile — {exc}. "
+                          "The cell was NOT run." + _SYNTAX_FIX_HINT)
+
+
 # ---- UDS transport (local backend) ---------------------------------------
 
 _UDS_TRANSPORT_HEADER = '''\
@@ -745,6 +775,13 @@ def execute_code(
     if not code or not code.strip():
         return tool_error("No code provided. execute_code requires a non-empty 'code' "
                           "parameter containing Python source. To run shell commands, use terminal(command=...) instead.")
+    # Pre-flight compile check: the kernel runner compiles the cell itself
+    # (hermes_kernel_runner.run_cell), so a SyntaxError used to surface only as an
+    # opaque kernel traceback after a round trip (default:cron_1c9fac404210,
+    # 2026-10-08 — a heredoc nested in a Python string). The runner applies no
+    # compile flags, so a cell that fails here would fail there identically.
+    if _syntax_error := _preflight_syntax_error(code):
+        return _syntax_error
     # Gated on PID-file ownership, not the inherited env marker.
     # Hard-block gateway-lifecycle commands, mirroring the terminal_tool guard (#68289): without this,
     # execute_code is a straight bypass — the terminal() path refuses `launchctl bootout ai.hermes.gateway`,

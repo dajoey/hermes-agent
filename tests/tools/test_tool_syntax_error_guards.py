@@ -122,3 +122,54 @@ def test_tool_call_arguments_json_error_shows_the_spot():
     assert "arguments is not valid JSON" in err
     assert "near:" in err
     assert "resend the payload unchanged" in err
+
+
+# --- execute_code pre-flight syntax check -----------------------------------
+# default:cron_1c9fac404210_20261008_093019 (2026-10-08): a shell heredoc nested
+# in a double-quoted Python string collapsed its quoting; the SyntaxError only
+# surfaced as an opaque hermes_kernel_runner traceback and cost a round trip.
+
+CITED_HEREDOC_CELL = (
+    "from hermes_tools import terminal\n"
+    "r = terminal(\"python3 - <<'EOF'\n"
+    "import json, os, urllib.request\n"
+    "print('hi')\n"
+    "EOF\")\n"
+    "print(r)\n"
+)
+
+
+def test_preflight_syntax_error_flags_cited_heredoc_quote_collapse():
+    from tools.code_execution_tool import _preflight_syntax_error
+    err = _preflight_syntax_error(CITED_HEREDOC_CELL)
+    assert err is not None
+    assert "SyntaxError" in err
+    assert "line 2" in err
+    assert "was NOT run" in err
+    # the offending source line is quoted so the model can fix the exact spot
+    assert "terminal(" in err
+    # the fix hint names the actual pattern, not a bare decode message
+    assert "heredoc" in err.lower()
+    assert "never resend the code unchanged" in err.lower()
+
+
+def test_preflight_syntax_error_clear_for_valid_code():
+    from tools.code_execution_tool import _preflight_syntax_error
+    assert _preflight_syntax_error("from hermes_tools import terminal\nprint('ok')\n") is None
+    assert _preflight_syntax_error("import json\nr = terminal(\"echo <<'EOF' is fine in a string\")\n") is None
+
+
+def test_execute_code_rejects_uncompilable_code_without_spawning_kernel():
+    from tools.code_execution_tool import execute_code
+    with patch("tools.code_kernel.execute_in_session_kernel",
+               side_effect=AssertionError("kernel must not spawn for uncompilable code")):
+        result = json.loads(execute_code(code=CITED_HEREDOC_CELL))
+    assert "error" in result
+    assert "SyntaxError" in result["error"]
+    assert "was NOT run" in result["error"]
+
+
+def test_execute_code_still_runs_valid_code():
+    from tools.code_execution_tool import execute_code
+    result = json.loads(execute_code(code="print('preflight_ok')"))
+    assert "preflight_ok" in json.dumps(result)
