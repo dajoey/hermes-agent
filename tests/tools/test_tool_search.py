@@ -763,6 +763,12 @@ class TestDeferredCallSchemaProbe:
     def test_invalid_enum_is_blocked_before_dispatch(self):
         import model_tools
 
+        # Enum blocking is full-schema validation, which needs jsonschema.
+        # Without it the validator fails open by design (required-only
+        # validation, see tools/tool_search_validation.py); the degraded
+        # behavior is covered by the fail-open tests below.
+        pytest.importorskip("jsonschema")
+
         calls = []
         name = "mcp_probe_enum_validation"
         toolset = "mcp-probe-enum-validation"
@@ -811,6 +817,10 @@ class TestDeferredCallSchemaProbe:
         self, suffix, arguments, expected_path, expected_constraint,
     ):
         from tools.tool_search import validate_deferred_call_args
+
+        # Nested-path reporting is full-schema validation, which needs
+        # jsonschema; without it the validator fails open by design.
+        pytest.importorskip("jsonschema")
 
         calls = []
         name = f"mcp_probe_{suffix}"
