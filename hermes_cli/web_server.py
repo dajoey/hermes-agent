@@ -212,6 +212,19 @@ def _get_pty_active_session_files(app: FastAPI) -> dict[str, Path]:
 
 app = FastAPI(title="Hermes Agent", version=get_version_info().base_version, lifespan=app_lifespan)
 
+# Validation errors must never echo the submitted body: FastAPI's stock handler includes each
+# error's ``input``, which for a missing field is the whole parsed body -- a rejected
+# /auth/password-login answered with the password it was just sent, and the agent hooks that
+# persist tool output stored that response verbatim (card t_abe3a244). App-wide on purpose:
+# any route whose body carries a secret is covered. Shape unchanged (422 + {"detail": [...]}
+# with loc/msg/type).
+from fastapi.exceptions import RequestValidationError
+from hermes_cli.web_server_validation import validation_error_response
+
+# Starlette types the handler slot as Callable[[Request, Exception], Response]; the handler names
+# the one exception class it is registered for.
+app.add_exception_handler(RequestValidationError, validation_error_response)  # type: ignore[arg-type]
+
 from hermes_cli.dashboard_auth.body_limit import AuthBodyLimitMiddleware
 
 # Register first (innermost): auth gates run before this, JSON parsing after it.

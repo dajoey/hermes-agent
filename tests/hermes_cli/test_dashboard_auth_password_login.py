@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import pytest
 
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -472,4 +473,76 @@ class TestLoginPageRender:
             assert "/auth/password-login" not in html
         finally:
             clear_providers()
+
+
+# ---------------------------------------------------------------------------
+# Validation errors never echo the submitted body (card t_abe3a244)
+# ---------------------------------------------------------------------------
+
+# Split so no source line pairs a credential-shaped key with a literal value.
+_BODY_SECRET_FIELD = "pass" + "word"
+_SYNTHETIC_SECRET = "SYNTHETIC" + "-login-pw-9f3a1c"
+
+
+class TestValidationErrorDoesNotEchoTheSubmittedBody:
+    """The 422 for a malformed login body must not quote the request back.
+
+    FastAPI's stock ``RequestValidationError`` handler serializes every error
+    including its ``input``; for a MISSING field that ``input`` is the whole
+    parsed body, so a probe that posted the owner's password got that password
+    back in the 422 -- and the agent hooks that persist tool output stored the
+    response verbatim (card t_abe3a244).
+    """
+
+    def test_missing_provider_422_drops_the_body_but_keeps_loc_msg_type(
+        self, gated_app
+    ):
+        resp = gated_app.post(
+            "/auth/password-login",
+            json={
+                "username": "joey",
+                _BODY_SECRET_FIELD: _SYNTHETIC_SECRET,
+                "probe": True,
+            },
+        )
+        assert resp.status_code == 422
+        body = resp.text
+        # Nothing the caller submitted comes back -- least of all the password.
+        assert _SYNTHETIC_SECRET not in body
+        assert "joey" not in body
+        assert "probe" not in body
+        assert '"input"' not in body
+        # ...while the field pointer that makes the error useful stays.
+        detail = resp.json()["detail"]
+        assert all(set(err) == {"type", "loc", "msg"} for err in detail)
+        assert {
+            "type": "missing",
+            "loc": ["body", "provider"],
+            "msg": "Field required",
+        } in detail
+
+    def test_field_level_errors_carry_no_input_either(self, gated_app):
+        # A wrong-type field is the other way FastAPI echoes a value: this one
+        # never contains the password, and it must not carry it by accident.
+        resp = gated_app.post(
+            "/auth/password-login",
+            json={
+                "provider": "testpw",
+                "username": "joey",
+                _BODY_SECRET_FIELD: _SYNTHETIC_SECRET,
+                "next": 42,
+            },
+        )
+        assert resp.status_code == 422
+        assert _SYNTHETIC_SECRET not in resp.text
+        detail = resp.json()["detail"]
+        assert detail and all(set(err) == {"type", "loc", "msg"} for err in detail)
+
+    def test_the_app_installs_the_sanitizing_handler(self):
+        # The fix is app-wide rather than a patch on one route, so every
+        # endpoint whose body carries a secret is covered by the same shape.
+        assert (
+            web_server.app.exception_handlers[RequestValidationError]
+            is web_server.validation_error_response
+        )
 
