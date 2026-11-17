@@ -19,6 +19,13 @@ DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"
 LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choice
 
 
+#: How long a run whose only remaining fallback rungs were GATED for the failure waits before the
+#: card is offered to the dispatcher again. A gated rung is a plan window the provider says is not
+#: open for this failure (Z.ai codes other than 1310), so the work is not lost and no other model can
+#: help it: the run parks and the card retries instead of spending its consecutive-failure budget.
+GATED_DEFER_SECONDS = 900
+
+
 DEFAULT_CONFIG = {
     "model": "",
     "providers": {},

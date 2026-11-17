@@ -17,6 +17,7 @@ and drives the real walk site ``chat_completion_helpers.try_activate_fallback`` 
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -415,3 +416,56 @@ def test_unknown_entry_key_survives_config_loading():
     assert chain[0]["only_on_provider_codes"] == ["1310"]
     assert cch.rung_allowed(chain[0], "1308") is False
     assert cch.rung_allowed(chain[0], "1310") is True
+
+
+# --------------------------------------------------------------------------
+# the exhausted end: a gated walk PARKS the run, it does not fail it
+# --------------------------------------------------------------------------
+
+class _TurnAgent:
+    """The attributes ``_unattended_deferred_result`` reads off a live agent."""
+
+    def __init__(self, *, gated):
+        self.provider, self.model = "zai", "glm-5.3"
+        self.log_prefix = ""
+        self._gated_rung_skipped = gated
+        self._deferrals = []
+        self._status = []
+
+    def _flush_status_buffer(self):
+        pass
+
+    def _emit_status(self, message):
+        self._status.append(message)
+
+
+def test_gated_exhaustion_parks_and_is_not_a_plain_failure():
+    """(n) the exhausted end returns a deferred, retryable result when the rung was GATED.
+
+    Without this the card burns its failure budget on a provider window it did not cause: two
+    runs and the dispatcher blocks it (DEFAULT_FAILURE_LIMIT = 2).
+    """
+    from agent import turn_recovery as tr
+    from hermes_cli.config_defaults import GATED_DEFER_SECONDS
+    agent = _TurnAgent(gated=True)
+    before = time.time()
+    result = tr.gated_exhaustion_deferred_result(
+        agent, messages=[], api_call_count=3, classified=SimpleNamespace(reason=FailoverReason.rate_limit),
+    )
+    assert result is not None, "a gated exhaustion must be parked, not ended as a plain failure"
+    assert result["failure_reason"] == "gated_rung_plan_window_waiting"
+    assert result["failed"] is True and result["failure_retryable"] is True
+    assert before + GATED_DEFER_SECONDS <= result["deferred_until"] <= time.time() + GATED_DEFER_SECONDS
+    from agent.unattended_defer import get_deferral
+    assert get_deferral(agent) == result["deferred_until"], "the card's re-queue time comes from the deferral"
+
+
+def test_no_gated_rung_means_no_parking():
+    """(o) a walk that was never gated keeps today's behaviour, in every direction."""
+    from agent import turn_recovery as tr
+    agent = _TurnAgent(gated=False)
+    assert tr.gated_exhaustion_deferred_result(
+        agent, messages=[], api_call_count=1, classified=SimpleNamespace(reason=FailoverReason.rate_limit),
+    ) is None
+    from agent.unattended_defer import get_deferral
+    assert get_deferral(agent) is None

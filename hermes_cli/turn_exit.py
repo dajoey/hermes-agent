@@ -4,8 +4,13 @@ Worker identity is supplied by the caller, not inferred from a daemon's environm
 """
 
 # Provider walls do not spend a Kanban task's retry budget.
+# ``gated_rung_plan_window_waiting`` is the same class of event reached from the other side: the
+# worker's fallback rung was GATED for the failure (a Z.ai window that is not the weekly wall, or a
+# transport failure that carried no code), so the run ends as a deferred retryable non-completion
+# instead of an exhaustion failure. The card is requeued; nothing about it failed.
 TRANSIENT_PROVIDER_REASONS = frozenset({
     "rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout",
+    "gated_rung_plan_window_waiting",
 })
 # These failures need an operator change; the dispatcher parks the task immediately.
 TERMINAL_PROVIDER_REASONS = frozenset({

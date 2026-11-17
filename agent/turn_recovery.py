@@ -1060,6 +1060,7 @@ def _resolve_unattended_deferral(agent: Any, reason: Any, error_context: Any) ->
 
 def _unattended_deferred_result(
     agent: Any, reset_at: float, *, messages: list[dict[str, Any]], api_call_count: int, classified: Any,
+    summary: Optional[str] = None, failure_reason: Optional[str] = None,
 ) -> dict[str, Any]:
     """Terminal turn result for a deferred unattended run.
 
@@ -1069,28 +1070,62 @@ def _unattended_deferred_result(
     worker re-schedule precisely instead of retrying blind. Callers that don't know
     about deferral see an ordinary retryable failure — which is the correct degraded
     behaviour, not a wrong one.
+
+    ``summary`` / ``failure_reason`` override the rate-limit ones for a caller whose
+    reason is not a rate limit on the primary (the gated-rung park below); every other
+    caller passes nothing and gets the text above byte for byte.
     """
     from agent.unattended_defer import format_reset, record_deferral
     record_deferral(agent, reset_at)
     when = format_reset(reset_at)
-    summary = (
-        f"Deferred: {getattr(agent, 'model', '?')} via {getattr(agent, 'provider', '?')} is "
-        f"rate-limited until {when}. This is an unattended run "
-        f"(fallback.unattended_on_rate_limit=defer), so it was parked rather than falling "
-        f"back to a costlier model."
-    )
+    if summary is None:
+        summary = (
+            f"Deferred: {getattr(agent, 'model', '?')} via {getattr(agent, 'provider', '?')} is "
+            f"rate-limited until {when}. This is an unattended run "
+            f"(fallback.unattended_on_rate_limit=defer), so it was parked rather than falling "
+            f"back to a costlier model."
+        )
     logger.warning("%s%s", getattr(agent, "log_prefix", ""), summary)
     agent._flush_status_buffer()
     agent._emit_status(f"⏸️ {summary}")
     return {
         "final_response": summary, "messages": messages, "api_calls": api_call_count,
         "completed": False, "failed": True, "error": summary,
-        "failure_reason": "unattended_rate_limit_deferred", "failure_retryable": True,
+        "failure_reason": failure_reason or "unattended_rate_limit_deferred", "failure_retryable": True,
         "deferred_until": float(reset_at),
         "deferral_reason": getattr(classified.reason, "value", str(classified.reason)),
         "deferred_provider": str(getattr(agent, "provider", "") or ""),
         "deferred_model": str(getattr(agent, "model", "") or ""),
     }
+
+
+def gated_exhaustion_deferred_result(
+    agent: Any, *, messages: list[dict[str, Any]], api_call_count: int, classified: Any,
+) -> Optional[dict[str, Any]]:
+    """Park the run when the walk was refused because the chain's rungs are GATED for this failure.
+
+    ``try_activate_fallback`` marks ``agent._gated_rung_skipped`` when the only rungs left ahead of
+    ``_fallback_index`` carry ``only_on_provider_codes`` and the failure's provider code is not one of
+    them (a Z.ai 1308/1302, a 5xx, an unknown code, or a transport failure that carried no body at
+    all). Nothing is broken — the plan window is simply not open for this failure — so the turn ends
+    as a DEFERRED, RETRYABLE non-completion instead of an exhaustion failure: the kanban worker
+    re-queues the card with ``not_before`` (``agent.unattended_defer.record_deferral`` →
+    ``finalize_turn`` → ``kanban_db.defer_task``), which does not consume the consecutive-failure
+    budget, so two capped runs cannot block healthy work.
+
+    Returns None when no rung was gated in this attempt cycle: the caller ends the turn exactly as it
+    did before.
+    """
+    if not getattr(agent, "_gated_rung_skipped", False):
+        return None
+    from hermes_cli.config_defaults import GATED_DEFER_SECONDS
+    logger.info("Gated exhaustion deferred for %ds: plan window waiting", int(GATED_DEFER_SECONDS))
+    return _unattended_deferred_result(
+        agent, time.time() + GATED_DEFER_SECONDS, messages=messages,
+        api_call_count=api_call_count, classified=classified,
+        failure_reason="gated_rung_plan_window_waiting",
+        summary="Deferred: Z.ai plan window is waiting; the paid rung is gated to code 1310.",
+    )
 
 
 def nonretryable_client_error_result(

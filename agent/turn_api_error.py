@@ -21,7 +21,7 @@ from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_recovery import (
     _NONRETRYABLE_LABELS, abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
-    interruptible_backoff_sleep, log_api_error_attempt,
+    gated_exhaustion_deferred_result, interruptible_backoff_sleep, log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
 )
@@ -366,6 +366,16 @@ def settle_unrecovered_error(
                 active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
                 retry_count = compression_attempts = 0
                 return _verdict("break")
+        # The walk was refused because the rungs that remain are GATED for this failure (a Z.ai
+        # window that is not the weekly wall, or a transport failure with no code at all). Nothing
+        # is broken and no other model can help: park the run so the card is re-queued instead of
+        # charged a failure it did not cause (card t_a5784ea1, ask C). The harness found this
+        # terminal too — a Z.ai 429 classified non-retryable ends HERE, not at max-retries.
+        _gated_deferred = gated_exhaustion_deferred_result(
+            agent, messages=messages, api_call_count=api_call_count, classified=classified,
+        )
+        if _gated_deferred is not None:
+            return _verdict("return", _gated_deferred)
         # Terminal from here: collapse the continuation trail once, before the persist.
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
         return _verdict("return", nonretryable_client_error_result(
@@ -416,6 +426,15 @@ def settle_unrecovered_error(
             if _ladder["action"] == "continue":
                 retry_count = 0
             return _verdict(_ladder["action"], _ladder.get("result"))
+        # The walk was refused because the rungs that remain are GATED for this failure (a Z.ai
+        # window that is not the weekly wall, or a transport failure with no code at all). Nothing
+        # is broken and no other model can help: park the run so the card is re-queued instead of
+        # charged a failure it did not cause (card t_a5784ea1, ask C).
+        _gated_deferred = gated_exhaustion_deferred_result(
+            agent, messages=messages, api_call_count=api_call_count, classified=classified,
+        )
+        if _gated_deferred is not None:
+            return _verdict("return", _gated_deferred)
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
         return _verdict("return", max_retries_exhausted_result(
             agent, api_error, classified, attempts=attempts_made, is_rate_limited=is_rate_limited,
