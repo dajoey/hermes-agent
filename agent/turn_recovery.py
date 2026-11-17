@@ -1085,6 +1085,19 @@ def _unattended_deferred_result(
             f"(fallback.unattended_on_rate_limit=defer), so it was parked rather than falling "
             f"back to a costlier model."
         )
+    # Hand the card this run owns its ``not_before`` HERE, where the deferral is created:
+    # the deferred result leaves the loop through ``_run_api_retry_loop``'s early ``return``
+    # and never reaches ``finalize_turn``, which is where the parking used to live (measured
+    # live 2026-11-16: ``deferred_until`` set on the result, no ``finalize_turn`` entry, the
+    # card re-offered every dispatch tick). No card identity (cron, interactive) = no-op.
+    try:
+        from agent.kanban_turn_recovery import park_owned_card_for_deferral
+        from agent.unattended_defer import get_deferral_detail
+        park_owned_card_for_deferral(
+            reset_at, reason=summary, detail=get_deferral_detail(agent), agent=agent, log=logger,
+        )
+    except Exception:
+        logger.debug("kanban card park failed for a deferred run", exc_info=True)
     logger.warning("%s%s", getattr(agent, "log_prefix", ""), summary)
     agent._flush_status_buffer()
     agent._emit_status(f"⏸️ {summary}")

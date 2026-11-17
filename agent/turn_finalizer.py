@@ -122,46 +122,24 @@ def _guarded_cleanup(label: str, fn: Callable[[], Any], errors: list[str], logge
         logger.error("finalize_turn: _%s failed: %s", label, err, exc_info=True)
 
 
-def _record_kanban_deferral(kanban_task: str, reset_at: float, detail: dict, logger: logging.Logger) -> bool:
-    """Re-queue this worker's card with a ``not_before`` gate (defer-on-429).
+def _park_deferred_kanban_card(agent, reset_at: float, logger: logging.Logger) -> bool:
+    """Park the card this worker owns when a deferral was recorded but never acted on.
 
-    Routed through ``kanban_db.defer_task``, NOT ``_record_task_failure`` and NOT
-    ``block_task``: the worker didn't fail and no human is needed — the provider was
-    capped and said when it resets. Consuming the failure budget would trip the
-    circuit breaker after two capped days; blocking would page Joey for something
-    that fixes itself. Returns True when the card was parked.
+    A thin call into ``agent.kanban_turn_recovery.park_owned_card_for_deferral``, which is
+    ALSO called where the deferral is created (``turn_recovery._unattended_deferred_result``):
+    a deferred turn leaves the loop through ``_run_api_retry_loop``'s early ``return`` and
+    never reaches this finalizer, so the creation site is the one that actually parks a card
+    on the live path. This call covers the remaining paths that DO finalize (a deferral
+    recorded by an earlier walk attempt, the cron/defer-on-429 shape), and the
+    ``_kanban_card_parked_until`` marker the creation site leaves keeps it from trying a
+    second time and logging a misleading "already transitioned" for a card that was parked.
+    Returns True when this call parked the card.
     """
-    try:
-        from agent.unattended_defer import format_reset
-        from hermes_cli import kanban_db as _kb
-        from hermes_cli import kanban_db_connect as _kbc
-        run_id = os.environ.get("HERMES_KANBAN_RUN_ID")
-        reason = (
-            f"Deferred until {format_reset(reset_at)}: "
-            f"{detail.get('model') or '?'} via {detail.get('provider') or '?'} is rate-limited. "
-            "Unattended run parked instead of falling back to a costlier model."
-        )
-        _conn = _kbc.connect()
-        try:
-            deferred = _kb.defer_task(
-                _conn, kanban_task, not_before=reset_at, reason=reason,
-                expected_run_id=int(run_id) if run_id and run_id.isdigit() else None,
-                metadata={"deferred_until": float(reset_at), **detail},
-            )
-        finally:
-            with suppress(Exception):
-                _conn.close()
-        if deferred:
-            logger.warning("Kanban task %s deferred until %s", kanban_task, format_reset(reset_at))
-        else:
-            logger.warning(
-                "Kanban task %s could not be deferred (already transitioned); "
-                "leaving the normal terminal path to close it", kanban_task,
-            )
-        return deferred
-    except Exception as exc:
-        logger.error("Failed to defer kanban task %s: %s", kanban_task, exc, exc_info=True)
-        return False
+    from agent.kanban_turn_recovery import park_owned_card_for_deferral
+    from agent.unattended_defer import get_deferral_detail
+    return park_owned_card_for_deferral(
+        reset_at, detail=get_deferral_detail(agent), agent=agent, log=logger,
+    )
 
 
 def _resolve_budget_fallback(
@@ -712,12 +690,12 @@ def finalize_turn(
     # consecutive-failure budget on a provider cap the worker did not cause.
     _deferred_until = None
     with suppress(Exception):
-        from agent.unattended_defer import get_deferral, get_deferral_detail
+        from agent.unattended_defer import get_deferral
         _deferred_until = get_deferral(agent)
-        if _deferred_until and (_kanban_defer_task := os.environ.get("HERMES_KANBAN_TASK")):
-            _record_kanban_deferral(
-                _kanban_defer_task, _deferred_until, get_deferral_detail(agent), logger,
-            )
+        # The card is usually parked where the deferral was created (the live path never
+        # reaches this finalizer); the marker says so, and this call covers the rest.
+        if _deferred_until and not getattr(agent, "_kanban_card_parked_until", None):
+            _park_deferred_kanban_card(agent, _deferred_until, logger)
 
     final_response, _turn_exit_reason, preserved_verification_fallback, interrupted = _resolve_budget_fallback(
         agent, final_response=final_response, api_call_count=api_call_count,

@@ -40,6 +40,9 @@ pytestmark = pytest.mark.skipif(
 FAILING_STATUSES = ("failed", "blocked", "gave_up")
 DEFAULT_FAILURE_LIMIT = 2            # hermes_cli.kanban_db_dispatch.DEFAULT_FAILURE_LIMIT
 RUN_TIMEOUT_S = float(os.environ.get("HERMES_ZAI_GATE_RUN_TIMEOUT_S", "300"))
+# Slack on the deferred window: the run has to have reached the deferral a few seconds before
+# the assertion reads the board.
+DEFER_SLACK_S = 120.0
 
 
 # --------------------------------------------------------------------------- the stub endpoint
@@ -163,6 +166,10 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setenv("HERMES_KANBAN_CLAIM_TTL_SECONDS", "600")
+    # The dispatcher's own 300 s rate-limit cooldown would hold a rate_limited card out of the
+    # next tick by itself, which would mask whether the DEFERRAL's ``not_before`` is what parks
+    # it. Off: any respawn after a deferred run is the deferral's doing (or the hole is open).
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
     # The board's own fence: a run that inherited a delegated-child marker may only touch the
@@ -284,14 +291,23 @@ def test_gated_exhaustion_parks_the_card_instead_of_failing_it(
     assert final["consecutive_failures"] == 0, (
         f"{what} charged the card {final['consecutive_failures']} failure(s); "
         "a gated window must not spend the budget" + _why)
-    assert final["not_before"] or len(outcome["snapshots"]) > 1, (
-        f"{what} neither parked the card (no not_before) nor let the dispatcher offer it "
+    # AC1: the run's own deferral window lands on the card. The turn records it where the
+    # deferral is created (``turn_recovery._unattended_deferred_result``), because a deferred
+    # result returns through ``_run_api_retry_loop``'s early return and never reaches
+    # ``finalize_turn`` — measured here, not assumed.
+    from hermes_cli.config_defaults import GATED_DEFER_SECONDS
+    assert final["not_before"] is not None, (
+        f"{what} left the card dispatchable (no not_before): the next tick would spawn it "
         f"again ({final})" + _why)
-    # Either the turn parked the card itself (defer_task: ready + not_before, run outcome
-    # ``deferred``) or the worker left on the provider-wall sentinel and the dispatcher requeued it
-    # without counting a failure. Both leave it retryable; neither is a failure.
-    assert ("deferred" in outcome["events"] or "rate_limited" in outcome["events"]), (
-        f"{what} produced neither a deferral nor a provider-wall requeue: {outcome['events']}")
+    assert final["not_before"] >= int(time.time() + GATED_DEFER_SECONDS - DEFER_SLACK_S), (
+        f"{what} parked the card only until {final['not_before']}, not the deferral's "
+        f"{GATED_DEFER_SECONDS}s window (now={int(time.time())})" + _why)
+    assert "deferred" in outcome["events"], (
+        f"{what} parked the card without a ``deferred`` event on the board: {outcome['events']}"
+        + _why)
+    assert len(outcome["snapshots"]) == 1, (
+        f"{what} was spawned again instead of waiting out its window: {outcome['snapshots']}"
+        + _why)
     print(
         f"CASE {mode:<5} stub_hits={outcome['stub_hits']:<3} status={final['status']:<7} "
         f"consecutive_failures={final['consecutive_failures']} not_before={final['not_before']} "
@@ -304,8 +320,31 @@ def test_gated_exhaustion_parks_the_card_instead_of_failing_it(
     assert all(s["consecutive_failures"] == 0 and s["status"] not in FAILING_STATUSES
                for s in outcome["snapshots"]), (
         f"a spawn left the card failing: {outcome['snapshots']}")
-    # The second dispatch must find the card waiting or requeued, never failing again.
-    assert len(outcome["snapshots"]) <= 2, outcome["snapshots"]
+    # ... and the dispatcher must not offer it at all while the window is closed: one more
+    # REAL tick against the same board, with the cooldown OFF, so only the deferral's
+    # ``not_before`` can hold the card back.
+    from hermes_cli import kanban_db_dispatch as kbd
+    tick_conn = _conn()
+    try:
+        run_id_before = _row(tick_conn, outcome["task_id"])["current_run_id"]
+        again = kbd.dispatch_once(tick_conn, max_spawn=1, max_in_progress=1,
+                                  failure_limit=DEFAULT_FAILURE_LIMIT)
+        row = _row(tick_conn, outcome["task_id"])
+        events_after = [r[0] for r in tick_conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (outcome["task_id"],))]
+    finally:
+        tick_conn.close()
+    assert outcome["task_id"] not in [spawned[0] for spawned in again.spawned], (
+        f"{what} was offered to the dispatcher again while its window was still closed: "
+        f"{again.spawned}" + _why)
+    assert row["status"] != "running" and row["current_run_id"] == run_id_before, (
+        f"{what} started a new attempt on the next tick: {dict(row)}" + _why)
+    # Not an exact-equality check: the worker's own ``worker_result`` epilogue can land after
+    # the snapshot the case took. What must NOT appear is any sign of a new attempt.
+    new_events = [e for e in events_after[len(outcome["events"]):] if e not in ("worker_result",)]
+    assert new_events == [], (
+        f"{what} took board events during a tick that should have skipped it: "
+        f"{new_events}" + _why)
 
 
 def test_keyed_rung_never_takes_the_paid_route_on_a_non_1310_failure(

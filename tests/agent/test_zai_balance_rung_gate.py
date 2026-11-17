@@ -65,6 +65,16 @@ RATE_1302 = _status_error(429, _zai_body("1302", "Rate limit reached for request
 OVERLOAD_1305 = _status_error(429, _zai_body("1305", "The service may be temporarily overloaded, please try again later"))
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_worker_identity(monkeypatch):
+    """No inherited kanban pins: the gated park hands its card a ``not_before``, so a test
+    process running INSIDE a kanban worker (the normal case for a board worker lane) would
+    otherwise park the worker's own card on the real board."""
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB"):
+        monkeypatch.delenv(var, raising=False)
+    yield
+
+
 # --------------------------------------------------------------------------
 # agent fixture
 # --------------------------------------------------------------------------

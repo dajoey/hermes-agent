@@ -535,6 +535,15 @@ def _cmd_show(args: argparse.Namespace) -> int:
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
+    if task.not_before:
+        # A card parked by its own deferral (a provider window the dispatcher waits out) reads
+        # as WAITING, never as ordinary ready work: ``_lane_rows`` skips it until the clock passes.
+        _left = int(task.not_before) - int(time.time())
+        if _left > 0:
+            _mins, _secs = divmod(_left, 60)
+            field("waiting", f"until {_fmt_ts(task.not_before)} ({_mins}m {_secs}s left)")
+        else:
+            field("waiting", f"window open since {_fmt_ts(task.not_before)} (dispatchable now)")
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
     from hermes_cli import kanban_diagnostics as kd
@@ -636,7 +645,7 @@ def _cmd_executors(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         _print_json({"default_sandbox": kx.DEFAULT_SANDBOX, "executors": rows})
         return 0
-    print(f"hermes            Built-in Hermes worker (default)  [always available]")
+    print("hermes            Built-in Hermes worker (default)  [always available]")
     for row in rows:
         mark = "✓" if row["available"] else "✗"
         print(f"{row['name']:<17} {row['display_name']:<20} {mark} {row['detail']}")

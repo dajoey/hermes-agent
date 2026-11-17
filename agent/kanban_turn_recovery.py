@@ -99,6 +99,75 @@ def _resolve_task_id(task_id: Optional[str]) -> Optional[str]:
     return task_id.strip() or None
 
 
+def park_owned_card_for_deferral(
+    reset_at: float, *, reason: Optional[str] = None, detail: Optional[dict] = None,
+    agent: Any = None, log: Optional[logging.Logger] = None,
+) -> bool:
+    """Re-queue THIS worker's card with a ``not_before`` gate (defer-on-429 / gated park).
+
+    Routed through ``kanban_db.defer_task``, NOT ``_record_task_failure`` and NOT
+    ``block_task``: the worker didn't fail and no human is needed — the provider was capped
+    (or its plan window is closed) and said when the run may resume. Consuming the failure
+    budget would trip the circuit breaker after two capped days; blocking would page Joey
+    for something that fixes itself.
+
+    Identity is the dispatcher's own pins (``HERMES_KANBAN_TASK`` / ``_RUN_ID``, and
+    ``HERMES_KANBAN_DB`` for the board): the process that RUNS a card's turn carries them
+    (measured on the live harness — the managed worker that executes the turn inherits the
+    card's env; the submitter only strips its own copy before dialling the owner). No pin =
+    not a card run (cron, interactive) = no board write, and the caller's result already
+    carries ``deferred_until`` for its own scheduler.
+
+    Returns True when the card was parked.
+    """
+    task = kanban_task_id()
+    if not task:
+        return False
+    log = log or logger
+    try:
+        from agent.unattended_defer import format_reset
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_db_connect as _kbc
+        run_id = os.environ.get("HERMES_KANBAN_RUN_ID")
+        when = format_reset(reset_at)
+        board_reason = reason or (
+            f"Deferred until {when}: {getattr(agent, 'model', None) or (detail or {}).get('model') or '?'} "
+            f"via {getattr(agent, 'provider', None) or (detail or {}).get('provider') or '?'} is rate-limited. "
+            "Unattended run parked instead of falling back to a costlier model."
+        )
+        conn = _kbc.connect()
+        try:
+            deferred = _kb.defer_task(
+                conn, task, not_before=reset_at, reason=board_reason,
+                expected_run_id=int(run_id) if run_id and run_id.isdigit() else None,
+                metadata={"deferred_until": float(reset_at), **(detail or {})},
+            )
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if deferred:
+            log.warning("Kanban task %s deferred until %s", task, when)
+            if agent is not None:
+                # Proof for the OTHER terminal site (``finalize_turn``) that this card is
+                # already parked: it must not try again and log a misleading "already
+                # transitioned" warning for a card that was in fact parked.
+                try:
+                    agent._kanban_card_parked_until = float(reset_at)
+                except Exception:
+                    pass
+        else:
+            log.warning(
+                "Kanban task %s could not be deferred (already transitioned); "
+                "leaving the normal terminal path to close it", task,
+            )
+        return deferred
+    except Exception as exc:
+        log.error("Failed to defer kanban task %s: %s", task, exc, exc_info=True)
+        return False
+
+
 def kanban_turn_recovery_enabled(task_id: Optional[str] = None) -> bool:
     """On when a worker task id is carried and the attempt budget is non-zero."""
     if _resolve_task_id(task_id) is None:

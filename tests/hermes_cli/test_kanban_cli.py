@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,30 @@ def test_kanban_show_json_includes_runtime_limit(kanban_home):
 
     assert bounded["task"]["max_runtime_seconds"] == 2700
     assert uncapped["task"]["max_runtime_seconds"] is None
+
+
+def test_kanban_show_reads_a_deferred_card_as_waiting(kanban_home):
+    """A card parked by its own deferral reads as WAITING with the window it named.
+
+    AC2 of card t_38203117: the ``deferred`` event alone leaves a reader thinking the card is
+    ordinary ready work that the dispatcher keeps ignoring. The window has to be visible.
+    """
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="parked card")
+        assert kb.claim_task(conn, task_id)
+        task = kb.get_task(conn, task_id)
+        assert kb.defer_task(conn, task_id, not_before=time.time() + 900,
+                             reason="plan window waiting", expected_run_id=task.current_run_id)
+
+    output = kc.run_slash(f"show {task_id}")
+    assert "deferred" in output, "the deferred event must be listed"
+    assert "waiting:" in " ".join(output.split()), output
+    assert "left)" in output, "a future window says how long is left"
+    assert "status:    ready" in output or "status:   ready" in output
+
+    payload = json.loads(kc.run_slash(f"show {task_id} --json"))
+    assert payload["task"]["status"] == "ready"
+    assert payload["task"]["not_before"] and payload["task"]["not_before"] > time.time()
 
 
 def test_kanban_show_text_renders_graph_with_open_connection(kanban_home):
