@@ -902,6 +902,8 @@ _LATER_TASK_COLUMNS = (
     # workspace-write — full access is never the default and must be asked for
     # on the card explicitly.
     ("executor_sandbox", "executor_sandbox TEXT"),
+    # Runs lost to the platform, counted apart from consecutive_failures (kanban_platform_faults.py).
+    ("platform_faults", "platform_faults INTEGER NOT NULL DEFAULT 0"),
 )
 
 _NOTIFY_SUB_COLUMNS = (

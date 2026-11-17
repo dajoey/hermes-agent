@@ -1870,6 +1870,12 @@ DEFAULT_CONFIG = {
         # Auto-block after this many consecutive non-success attempts (spawn_failed, timed_out,
         # crashed) for the same task/profile. Reassignment resets the streak.
         "failure_limit": 2,
+        # Runs lost to the platform (gateway drain/restart, owner refusal, provider-config 400) count
+        # on a separate per-card counter, not failure_limit; at this many the card blocks.
+        "platform_fault_limit": 6,
+        # `hermes gateway restart` pauses new kanban claims and waits up to this many seconds for
+        # running kanban workers to finish before it signals the gateway.
+        "restart_drain_seconds": 900,
         # Worker stdout/stderr log rotation at spawn time (2 MiB + one backup). Raise to keep more
         # early failure evidence from long-running workers.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,

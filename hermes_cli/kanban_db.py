@@ -627,6 +627,9 @@ class Task:
     idempotency_key: Optional[str] = None
     # Column semantics: see SCHEMA_SQL.
     consecutive_failures: int = 0
+    # Runs the platform lost (drain, restart, owner refusal): kept off ``consecutive_failures``,
+    # capped by ``kanban.platform_fault_limit``. See hermes_cli/kanban_platform_faults.py.
+    platform_faults: int = 0
     worker_pid: Optional[int] = None
     last_failure_error: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
@@ -675,6 +678,7 @@ class Task:
             skills=skills_value,
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
+            platform_faults=int(g("platform_faults") or 0),
         )
 
 
@@ -823,6 +827,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- The circuit breaker in _record_task_failure trips when this
     -- exceeds DEFAULT_FAILURE_LIMIT consecutive non-successes.
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    -- Runs lost to the platform (drain, restart, owner refusal; kanban_platform_faults.py),
+    -- counted apart from consecutive_failures and reset wherever it resets.
+    platform_faults      INTEGER NOT NULL DEFAULT 0,
     worker_pid           INTEGER,
     -- Restart-stable fingerprint of worker_pid ("<boot/instantiation epoch>|<start time>",
     -- kanban_db_dispatch._process_fingerprint) recorded at spawn: liveness and kills require pid
@@ -1573,7 +1580,7 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
         if row["assignee"] != profile:
             # The failure streak is per task/profile; a new profile starts fresh.
             conn.execute(
-                "UPDATE tasks SET assignee = ?, consecutive_failures = 0, "
+                "UPDATE tasks SET assignee = ?, consecutive_failures = 0, platform_faults = 0, "
                 "last_failure_error = NULL WHERE id = ?", (profile, task_id),
             )
         else:
@@ -2161,24 +2168,31 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
-def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
+def recompute_ready(
+    conn: sqlite3.Connection, failure_limit: int | None = None, *, platform_fault_limit: int | None = None,
+) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
     ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
     ``consecutive_failures`` reached the limit (else the breaker could never
     trip). Limit order matches ``_record_task_failure``: ``max_retries`` >
-    ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``.
+    ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``. A block whose ``platform_faults`` reached
+    ``platform_fault_limit`` is held too: platform faults never move ``consecutive_failures``, so the
+    worker-budget check alone would re-promote it every tick (only ``unblock_task`` resets it).
 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
     """
+    from hermes_cli.kanban_platform_faults import DEFAULT_PLATFORM_FAULT_LIMIT, platform_cap_trip
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
+    if platform_fault_limit is None:
+        platform_fault_limit = DEFAULT_PLATFORM_FAULT_LIMIT
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
+            "SELECT id, status, consecutive_failures, platform_faults, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
@@ -2205,6 +2219,9 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                         else int(failure_limit)
                     )
                     if failures >= effective_limit:
+                        continue
+                    if (int(row["platform_faults"] or 0) >= int(platform_fault_limit)
+                            or platform_cap_trip(conn, task_id)):
                         continue
                     conn.execute(
                         "UPDATE tasks SET status = ? "
@@ -2444,6 +2461,7 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
 
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
+    platform_fault_limit: Optional[int] = None,
 ) -> int:
     """Reclaim ``running`` tasks whose claim expired; returns the count reclaimed.
 
@@ -2482,6 +2500,7 @@ def release_stale_claims(
         "  AND claim_expires < ?", (now,),
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
+    from hermes_cli.kanban_platform_faults import classify_platform_fault
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -2512,6 +2531,10 @@ def release_stale_claims(
             if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
             retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
+            # Only a pinned platform signature in the owner's own record of the loss classifies.
+            platform_fault, signature = classify_platform_fault(error, {})
+            platform_keys = ({"infrastructure": True, "platform_fault": True, "platform_signature": signature}
+                             if platform_fault else {})
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -2524,7 +2547,7 @@ def release_stale_claims(
             if cur.rowcount != 1:
                 continue
             run_id = _record_reclaim(
-                conn, row["id"], termination,
+                conn, row["id"], {**termination, **platform_keys},
                 error=error,
                 payload={
                     "stale_lock": row["claim_lock"],
@@ -2545,7 +2568,9 @@ def release_stale_claims(
             conn, row["id"], error,
             outcome="reclaimed", failure_limit=failure_limit,
             release_claim=False, end_run=False,
-            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            infrastructure=platform_fault, platform_fault_limit=platform_fault_limit,
+            event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status,
+                                 **platform_keys},
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
@@ -3814,7 +3839,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         # is a fresh start for the retry budget.
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL "
+            "consecutive_failures = 0, platform_faults = 0, last_failure_error = NULL "
             "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
         )
         if cur.rowcount != 1:
@@ -3926,7 +3951,7 @@ def invalidate_descendants_for_parent_reopen(
             conn.execute(
                 "UPDATE tasks SET status = 'todo', completed_at = NULL, "
                 "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
+                "current_run_id = NULL, consecutive_failures = 0, platform_faults = 0 WHERE id = ?", (row["id"],),
             )
             entry = {
                 "id": row["id"], "prior_status": previous_status,

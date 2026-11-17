@@ -77,6 +77,7 @@ _RESPAWN_BLOCKER_RE = re.compile(
 # a plain crash is excluded for its own reason: its persisted text carries the
 # worker's last output, which is context, not a diagnosis (#117097).
 _GUARD_FAILURE_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up"})
+_PLATFORM_FAULT_OUTCOMES = frozenset({"spawn_failed", "crashed", "reclaimed"})
 
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
@@ -1066,6 +1067,9 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    settle: Optional[tuple[int, str, dict]] = None
+    """``(run_id, evidence kind, event payload)`` when the run's own record says it finished:
+    ``_account_crashes`` settles the card from it instead of booking a crash."""
 
     @property
     def run_outcome(self) -> str:
@@ -1223,6 +1227,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
         ).fetchall()
         host_prefix = _kb._host_prefix()
         from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_platform_faults import classify_platform_fault, owner_record_settlement
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1244,6 +1249,19 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            settle = owner_record_settlement(conn, row["id"])
+            if settle is not None:
+                # The run's own record says the work finished: settle from it after this txn
+                # (complete_task / request_review open their own), never book it as a crash.
+                dead.settle = settle
+                sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+                continue
+            if not (dead.rate_limited or dead.protocol_violation):
+                is_platform, signature = classify_platform_fault(dead.error_text, dead.event_payload)
+                if is_platform:
+                    # Before _end_run: this payload becomes the closed run's metadata.
+                    dead.event_payload.update(infrastructure=True, platform_fault=True,
+                                              platform_signature=signature)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1331,19 +1349,24 @@ def _interrupted_exit(dead: _DeadWorker) -> bool:
     return dead.kind == "nonzero_exit" and int(dead.code) in tuple(128 + s for s in _INTERRUPT_SIGNALS)
 
 
-def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
+def _account_crashes(
+    conn: sqlite3.Connection, crash_details: list, *, platform_fault_limit: Optional[int] = None,
+) -> list[str]:
     """Count each crash against the breaker; returns the task ids it tripped.
 
-    Protocol violations get a BOUNDED violation-only budget independent of
-    ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
-    systemic same-error crashes (>= 3 identical fingerprints this tick) and
-    terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately.
+    A run whose own record says it finished is settled from it (no crash booked). A classified
+    platform fault (``kanban_platform_faults``) counts on ``platform_faults`` only, capped by
+    ``platform_fault_limit``, and is never part of a systemic same-error wave. Protocol
+    violations get a BOUNDED violation-only budget independent of ``consecutive_failures``
+    (per-task ``max_retries`` takes precedence); systemic same-error crashes (>= 3 identical
+    fingerprints this tick) and terminal provider errors (credential revoked, model gone — a
+    retry cannot heal them) trip immediately.
     """
+    from hermes_cli.kanban_platform_faults import settle_or_book_crash
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
-        if _interrupted_exit(dead):
+        if dead.settle is not None or dead.event_payload.get("platform_fault") or _interrupted_exit(dead):
             # A stop delivered to every worker in flight (a gateway stop) produces identical
             # exits in one tick; that is not evidence of a broken environment.
             continue
@@ -1351,7 +1374,21 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
-        if dead.protocol_violation:
+        if dead.settle is not None and not settle_or_book_crash(conn, tid, pid, claimer, dead):
+            continue
+        if dead.event_payload.get("platform_fault"):
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                release_claim=False,
+                end_run=False,
+                infrastructure=True,
+                platform_fault_limit=platform_fault_limit,
+                event_payload_extra={"pid": pid, "claimer": claimer,
+                                     "platform_signature": dead.event_payload.get("platform_signature")},
+            )
+        elif dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
             if trow is None:
@@ -1415,7 +1452,9 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     return auto_blocked
 
 
-def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> list[str]:
+def detect_crashed_workers(
+    conn: sqlite3.Connection, board: Optional[str] = None, *, platform_fault_limit: Optional[int] = None,
+) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
     Restores the source phase immediately (no waiting for the claim TTL), for
@@ -1427,7 +1466,8 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    auto_blocked = (_account_crashes(conn, sweep.crash_details, platform_fault_limit=platform_fault_limit)
+                    if sweep.crash_details else [])
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
@@ -1476,6 +1516,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    platform_fault_limit: Optional[int] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1489,18 +1530,24 @@ def _record_task_failure(
     ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``. ``force_trip`` trips
     unconditionally (caller applied its own bounded-retry policy).
 
-    ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
-    #114720) — nothing about the card ran, so the run and event are recorded
-    with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
-    the breaker never trips; the card stays retryable and
-    :func:`check_respawn_guard` spaces the retries.
+    ``infrastructure=True``: the platform lost the run, not the card — the host
+    refused the spawn (no restart-safe scope, #114720) or a classified platform
+    fault (``kanban_platform_faults``) — so the run and event are recorded with
+    ``infrastructure: true``, ``consecutive_failures`` is left alone and
+    ``platform_faults`` counts it instead; the card stays retryable
+    (:func:`check_respawn_guard` spaces the retries) until ``platform_faults``
+    reaches ``platform_fault_limit``, which blocks it non-sticky with
+    ``limit_source: "platform"`` (``recompute_ready`` holds that block).
     """
+    from hermes_cli.kanban_platform_faults import DEFAULT_PLATFORM_FAULT_LIMIT
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
+    if platform_fault_limit is None:
+        platform_fault_limit = DEFAULT_PLATFORM_FAULT_LIMIT
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id "
+            "SELECT consecutive_failures, platform_faults, status, max_retries, current_run_id "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
@@ -1511,35 +1558,39 @@ def _record_task_failure(
             else ("review" if row["status"] == "review" else "ready")
         )
         failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
+        platform_faults = int(row["platform_faults"] or 0) + (1 if infrastructure else 0)
+        platform_trip = infrastructure and platform_faults >= int(platform_fault_limit)
 
         # Per-task override wins over caller-supplied and default thresholds.
         task_override = _kb._row_get(row, "max_retries")
-        if task_override is not None:
+        if platform_trip:
+            effective_limit, limit_source = int(platform_fault_limit), "platform"
+        elif task_override is not None:
             effective_limit, limit_source = int(task_override), "task"
         else:
             effective_limit, limit_source = int(failure_limit), "dispatcher"
 
-        if infrastructure or not (force_trip or failures >= effective_limit):
+        if not platform_trip and (infrastructure or not (force_trip or failures >= effective_limit)):
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                    "consecutive_failures = ?, last_failure_error = ? "
+                    "consecutive_failures = ?, platform_faults = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
-                    (retry_status, failures, error, task_id),
+                    (retry_status, failures, platform_faults, error, task_id),
                 )
             else:
                 conn.execute(
-                    "UPDATE tasks SET consecutive_failures = ?, "
+                    "UPDATE tasks SET consecutive_failures = ?, platform_faults = ?, "
                     "last_failure_error = ? WHERE id = ?",
-                    (failures, error, task_id),
+                    (failures, platform_faults, error, task_id),
                 )
             # Timeout/crash path's caller already emitted its own event.
             if end_run:
                 detail = {"failures": failures, "retry_status": retry_status}
                 if infrastructure:
-                    detail["infrastructure"] = True
+                    detail.update(infrastructure=True, platform_faults=platform_faults)
                 run_id = _kb._end_run(
                     conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
                 )
@@ -1552,9 +1603,9 @@ def _record_task_failure(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
-            + "consecutive_failures = ?, last_failure_error = ? "
+            + "consecutive_failures = ?, platform_faults = ?, last_failure_error = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
-            (failures, error, task_id),
+            (failures, platform_faults, error, task_id),
         )
         payload = {
             "failures": failures,
@@ -1575,9 +1626,13 @@ def _record_task_failure(
                     "effective_limit": effective_limit,
                     "limit_source": limit_source,
                     "retry_status": retry_status,
+                    **({"infrastructure": True, "platform_faults": platform_faults} if platform_trip else {}),
                 },
             )
-        if force_trip:
+        if platform_trip:
+            # Never sticky: the counter judges this block, and ``recompute_ready`` reads it.
+            payload["platform_faults"] = platform_faults
+        elif force_trip:
             # The caller applied its own bounded policy, so the counter cannot
             # judge this block: ``recompute_ready`` holds it for an operator.
             payload["sticky"] = True
@@ -1643,7 +1698,7 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
     """
     with _kb.write_txn(conn):
         conn.execute(
-            "UPDATE tasks SET consecutive_failures = 0, "
+            "UPDATE tasks SET consecutive_failures = 0, platform_faults = 0, "
             "last_failure_error = NULL WHERE id = ?",
             (task_id,),
         )
@@ -1700,9 +1755,14 @@ def check_respawn_guard(
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
     ).fetchone()
+    latest_meta = _kb._json_dict(latest_run["metadata"]) if latest_run is not None else {}
     infrastructure = (latest_run is not None and latest_run["outcome"] == "spawn_failed"
-                      and bool(_kb._json_dict(latest_run["metadata"]).get("infrastructure")))
-    ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
+                      and bool(latest_meta.get("infrastructure")))
+    # A run the platform lost (kanban_platform_faults) is spaced the same way as
+    # an infrastructure spawn refusal: the host condition is not the card's.
+    platform_fault = (latest_run is not None and latest_run["outcome"] in _PLATFORM_FAULT_OUTCOMES
+                      and bool(latest_meta.get("platform_fault")))
+    ended_at = _kb._to_epoch(latest_run["ended_at"]) if (infrastructure or platform_fault) else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
@@ -2103,6 +2163,7 @@ def dispatch_once(
     max_spawn: Optional[int] = None,
     max_in_progress: Optional[int] = None,
     failure_limit: int = DEFAULT_FAILURE_LIMIT,
+    platform_fault_limit: Optional[int] = None,
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
@@ -2126,6 +2187,7 @@ def dispatch_once(
             max_spawn=max_spawn,
             max_in_progress=max_in_progress,
             failure_limit=failure_limit,
+            platform_fault_limit=platform_fault_limit,
             stale_timeout_seconds=stale_timeout_seconds,
             board=board,
             default_assignee=default_assignee,
@@ -2180,6 +2242,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    platform_fault_limit: Optional[int] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2309,7 +2372,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
-            infrastructure=infrastructure,
+            infrastructure=infrastructure, platform_fault_limit=platform_fault_limit,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2323,21 +2386,24 @@ def _run_reclaim_phase(
     failure_limit: int,
     reconcile_orphans: bool,
     board: Optional[str] = None,
+    platform_fault_limit: Optional[int] = None,
 ) -> None:
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
-    result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit,
+                                                platform_fault_limit=platform_fault_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
-    result.crashed = detect_crashed_workers(conn, board=board)
+    result.crashed = detect_crashed_workers(conn, board=board, platform_fault_limit=platform_fault_limit)
     # Side-channel attributes (see detect_crashed_workers); rate-limited tasks
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit,
+                                          platform_fault_limit=platform_fault_limit)
 
 
 def _tick_spawn_budget(
@@ -2477,6 +2543,7 @@ def _dispatch_once_locked(
     max_spawn: Optional[int] = None,
     max_in_progress: Optional[int] = None,
     failure_limit: int = DEFAULT_FAILURE_LIMIT,
+    platform_fault_limit: Optional[int] = None,
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
@@ -2492,7 +2559,15 @@ def _dispatch_once_locked(
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
+        platform_fault_limit=platform_fault_limit,
     )
+    from hermes_cli.kanban_platform_faults import claim_pause_active
+    pause = claim_pause_active()
+    if pause is not None:
+        # A restart is draining in-flight workers: reclaim and promote, but claim nothing new.
+        _kb._log.info("kanban claim pause active (reason=%s, started_at=%s): skipping new claims",
+                      pause.get("reason", "unreadable marker"), pause.get("started_at"))
+        return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2535,7 +2610,7 @@ def _dispatch_once_locked(
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
-        failure_limit=failure_limit, spawn_fn=spawn_fn,
+        failure_limit=failure_limit, spawn_fn=spawn_fn, platform_fault_limit=platform_fault_limit,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
     )
     default_assignee = _resolve_default_assignee(default_assignee)

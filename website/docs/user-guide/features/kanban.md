@@ -625,6 +625,28 @@ retry budget. This usually means
 the model wrote a plain-text answer and exited without using the Kanban tool
 surface.
 
+**Platform faults:** a run lost to the platform rather than the card — a gateway
+drain or restart (`runtime_draining`, `runtime_retired`), the owner refusing the
+worker's board calls (`Kanban owner refused`), a worker whose stdin closed
+(`EOFError`), or the provider-config HTTP 400 (`please use low, high, or max`) —
+is counted on the card's `platform_faults` column instead of
+`consecutive_failures`, so it never spends the `kanban.failure_limit` budget.
+An interrupt exit (130/143) or `owner admission settled interrupted` counts as a
+platform fault only inside a restart's claim-pause window; a bare
+`managed_worker_failed` is always the card's. At `kanban.platform_fault_limit`
+(default 6) the card blocks with a `gave_up` event carrying
+`limit_source: "platform"`; that block is not auto-promoted and `hermes kanban
+unblock <id>` resets the counter. A dead worker whose run already recorded
+`completed` or `review_requested` is settled from that record
+(`settled_from_owner_record` event) instead of being booked as a crash. The
+signature table lives in `hermes_cli/kanban_platform_faults.py`.
+
+**Restart claim-pause:** `hermes gateway restart` writes
+`<kanban home>/.kanban_claim_pause.json` before it signals the gateway; while it
+exists no dispatcher claims new work. The restart first waits up to
+`kanban.restart_drain_seconds` (default 900) for running kanban workers to
+finish, then removes the marker when the restart is done.
+
 The lifecycle plus the load-bearing reference details (workspace kinds, deliverable `artifacts`, claiming created cards) ship in that system-prompt block, so every worker has them regardless of which profile it runs under — no per-profile skill setup required.
 
 **Worker session names.** A worker's session is titled after its card (`Fix the swap modal`, or `Kanban task <id>` when the board row can't be read) at spawn, so `hermes sessions` and session search show the card, not a model's guess. Workers never make the auxiliary `title_generation` model call that names interactive sessions; a manual `/title` in a worker session still wins.

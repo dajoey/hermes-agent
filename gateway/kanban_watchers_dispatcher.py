@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from gateway.kanban_watchers_common import _board_slugs, _positive_int_setting, logger
+from hermes_cli.kanban_platform_faults import DEFAULT_PLATFORM_FAULT_LIMIT, resolve_platform_fault_limit
 
 
 def _kbc():
@@ -41,6 +42,7 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    platform_fault_limit: int = DEFAULT_PLATFORM_FAULT_LIMIT
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -82,6 +84,12 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
                        raw_failure_limit, kb.DEFAULT_FAILURE_LIMIT)
         failure_limit = kb.DEFAULT_FAILURE_LIMIT
 
+    # Runs the platform lost (drain, restart, owner refusal) count apart from failure_limit.
+    platform_fault_limit = resolve_platform_fault_limit(kanban_cfg)
+    if kanban_cfg.get("platform_fault_limit") is not None and str(kanban_cfg["platform_fault_limit"]) != str(platform_fault_limit):
+        logger.warning("kanban dispatcher: invalid kanban.platform_fault_limit=%r; using %d",
+                       kanban_cfg.get("platform_fault_limit"), platform_fault_limit)
+
     # 0 disables stale detection.
     raw_stale = kanban_cfg.get("dispatch_stale_timeout_seconds", 0)
     try:
@@ -106,6 +114,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         max_spawn=max_spawn,
         max_in_progress=effective_max_in_progress,
         failure_limit=failure_limit,
+        platform_fault_limit=platform_fault_limit,
         stale_timeout_seconds=stale_timeout_seconds,
         # Requeue 'running' cards with broken claim bookkeeping (zombie-card
         # reconciliation); false keeps orphans frozen for manual forensics.

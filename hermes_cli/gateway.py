@@ -3640,8 +3640,18 @@ def systemd_restart(system: bool = False):
     # persists for the get_running_pid / drain-timeout reads below.
     refresh_systemd_unit_if_needed(system=system)
     from gateway.status import get_running_pid
+    from hermes_cli.kanban_platform_faults import restart_claim_pause
     pid = get_running_pid() or _systemd_main_pid(system=system)
-    if pid is not None and probe_gateway_loop_liveness(pid) == GATEWAY_LOOP_WEDGED:
+    wedged = pid is not None and probe_gateway_loop_liveness(pid) == GATEWAY_LOOP_WEDGED
+    cfg = read_raw_config()
+    # No new kanban claims until the restart is over; a live loop first drains running workers.
+    with restart_claim_pause((cfg.get("kanban") if isinstance(cfg, dict) else None) or {},
+                             drain=pid is not None and not wedged):
+        _systemd_restart_under_claim_pause(system, pid, wedged)
+
+
+def _systemd_restart_under_claim_pause(system: bool, pid, wedged: bool) -> None:
+    if wedged:
         # Event loop provably dead: SIGUSR1 can't drain it, so bounded SIGTERM → SIGKILL and let systemd relaunch.
         print(
             # Health probe says the event loop is provably dead (#81642): the gateway cannot process a

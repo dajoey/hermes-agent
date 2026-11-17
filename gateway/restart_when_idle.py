@@ -7,6 +7,11 @@ background-delegation completion was refused ``runtime_draining`` for up to
 (turns, delegations, tool subprocesses). Parents could not hear back from their children for the
 whole wait, then lost them.
 
+Running kanban workers count as work too, but only until ``kanban.restart_drain_seconds`` after the
+wait began: past that bound they stop holding the restart (a board that always has a card in flight
+would otherwise hold it forever), the warning names them, and the stop interrupts them; their
+reclaim lands inside the restart's claim-pause window and is booked as a platform fault.
+
 Now the restart is "restart when idle": nothing is refused while work is in flight, the restart
 happens at the first moment no work is (background delegations, notify-watched background
 processes and queued completion notices count, since each delivers a new turn later), and the cap
@@ -27,6 +32,22 @@ logger = logging.getLogger("gateway.run")
 # How often the wait re-checks for idleness and refreshes the published ``active_work``.
 _POLL_S = 0.1
 _STATUS_EVERY_S = 30.0
+# Running kanban workers are read from the board at most this often during the wait.
+_KANBAN_POLL_S = 5.0
+
+
+def kanban_units(runner, now: float) -> list[dict]:
+    """One unit per running kanban worker while the restart wait is inside its kanban drain bound
+    (``_kanban_drain_deadline``, set by ``await_idle``); none outside a restart wait or past it."""
+    deadline = getattr(runner, "_kanban_drain_deadline", None)
+    if not isinstance(deadline, (int, float)) or now >= deadline:
+        return []
+    cached = getattr(runner, "_kanban_units_cache", None)
+    if cached is None or now - cached[0] >= _KANBAN_POLL_S:
+        from hermes_cli.kanban_platform_faults import running_kanban_workers
+        cached = runner._kanban_units_cache = (now, [{"kind": "kanban", "id": tid, "board": slug}
+                                                     for slug, tid in running_kanban_workers()])
+    return cached[1]
 
 
 def delegation_units(now: float) -> list[dict]:
@@ -83,7 +104,7 @@ def queued_notice_units(runner) -> list[dict]:
 
 def background_units(runner) -> list[dict]:
     now = time.time()
-    return delegation_units(now) + process_units(runner, now) + queued_notice_units(runner)
+    return delegation_units(now) + process_units(runner, now) + queued_notice_units(runner) + kanban_units(runner, now)
 
 
 def _log_view(units: list[dict]) -> str:
@@ -108,6 +129,10 @@ async def await_idle(runner) -> bool:
     force = getattr(runner, "_restart_force_event", None)
     if force is None:
         force = runner._restart_force_event = asyncio.Event()
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.kanban_platform_faults import resolve_restart_drain_seconds
+    kanban_cfg = ((await asyncio.to_thread(load_config_readonly)) or {}).get("kanban")
+    runner._kanban_drain_deadline = time.time() + resolve_restart_drain_seconds(kanban_cfg)
     if _idle(runner) or force.is_set():
         return not force.is_set()
     warn_every = float(getattr(runner, "_restart_after_turn_timeout", 0.0) or 0.0)
