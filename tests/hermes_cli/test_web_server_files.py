@@ -802,6 +802,38 @@ def test_sensitive_env_files_hidden_from_listing(forced_files_client):
     assert ".env.prod" not in names
 
 
+def test_dot_env_suffix_files_hidden_and_unreadable(forced_files_client):
+    """Regression for t_a7668ff7: ANY basename ending in ``.env`` carries env
+    secrets, not just the exact name ``.env`` / ``.env.<suffix>`` — a
+    task-workspace file like ``livepath.env`` or ``staging.env`` passed the
+    guard and would have been served by list/read/download. Files whose name
+    merely contains ``env`` (``env``, ``myenv``) stay readable."""
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+
+    (root / "config.txt").write_text("safe content")
+    for name in ("livepath.env", "staging.env", "notes.env", "LIVEPATH.ENV"):
+        (root / name).write_text("SECRET=fixture")
+    for name in ("env", "myenv"):
+        (root / name).write_text("not env syntax, just named env")
+
+    listing = client.get("/api/files", params={"path": str(root)})
+    assert listing.status_code == 200
+    names = [e["name"] for e in listing.json()["entries"]]
+    assert "config.txt" in names and "env" in names and "myenv" in names
+    for hidden in ("livepath.env", "staging.env", "notes.env", "LIVEPATH.ENV"):
+        assert hidden not in names, hidden
+
+    for name in ("livepath.env", "LIVEPATH.ENV"):
+        p = root / name
+        assert client.get("/api/files/read", params={"path": str(p)}).status_code == 403, name
+        assert client.get("/api/files/download", params={"path": str(p)}).status_code == 403, name
+        assert client.get("/api/files/stream", params={"path": str(p)}).status_code == 403, name
+    for name in ("env", "myenv"):
+        p = root / name
+        assert client.get("/api/files/read", params={"path": str(p)}).status_code == 200, name
+
+
 
 
 

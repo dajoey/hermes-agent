@@ -122,12 +122,13 @@ _SENSITIVE_MANAGED_DIR_SEQUENCES = tuple(tuple(d.lower().split("/")) for d in HO
 
 
 def _is_sensitive_filename(name: str) -> bool:
-    """Basename denylist: ``.env`` / ``.env.<suffix>`` / ``.envrc`` plus the
-    credential-store basenames. Case-insensitive so ``.ENV`` / ``Auth.JSON``
-    on case-insensitive mounts can't slip past. Basename-only — call sites use
-    :func:`_is_sensitive_path`, which adds the credential-directory check."""
+    """Basename denylist: any ``*.env`` basename (``.env``, ``.env.<suffix>``,
+    ``livepath.env``, ...) plus ``.envrc`` and the credential-store basenames.
+    Case-insensitive so ``.ENV`` / ``Auth.JSON`` on case-insensitive mounts
+    can't slip past. Basename-only — call sites use :func:`_is_sensitive_path`,
+    which adds the credential-directory check."""
     lowered = name.lower()
-    if lowered == ".env" or lowered.startswith(".env.") or lowered == ".envrc":
+    if lowered.endswith(".env") or lowered.startswith(".env.") or lowered == ".envrc":
         return True
     return lowered in _SENSITIVE_MANAGED_FILE_BASENAMES
 
