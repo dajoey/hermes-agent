@@ -1016,6 +1016,25 @@ class TestToolsConfigEndpoints:
 # _spawn_hermes_action env scrubbing (#52470)
 # ---------------------------------------------------------------------------
 
+def _stub_store_python(monkeypatch, tmp_path):
+    """Pin the launcher's store-python resolution to tmp_path.
+
+    This checkout can BE the Hermes home (the dashboard-admin suite runs inside
+    ~/.hermes), so _spawn_hermes_action -> runtime_command(PROJECT_ROOT) would
+    otherwise let store_root() stat the real home's store
+    (~/.hermes/tools/facts.json) and tests/home_io_guard.py rightly refuses.
+    On a checkout outside the home the same call is harmless, which is why
+    upstream CI stays green. These tests assert on the spawned env/argv, not
+    on the interpreter path, so a tmp store python is enough.
+    """
+    from hermes_cli import _launchers
+
+    monkeypatch.setattr(
+        _launchers, "resolve_store_python",
+        lambda root, **kw: tmp_path / "store" / "bin" / "python3",
+    )
+
+
 def test_spawn_hermes_action_scrubs_gateway_loop_guard_env(monkeypatch, tmp_path):
     """The dashboard runs inside the gateway, so os.environ has
     _HERMES_GATEWAY=1. Spawned actions (e.g. `gateway restart`) must NOT inherit
@@ -1024,6 +1043,7 @@ def test_spawn_hermes_action_scrubs_gateway_loop_guard_env(monkeypatch, tmp_path
     """
     import hermes_cli.web_server as ws
 
+    _stub_store_python(monkeypatch, tmp_path)
     monkeypatch.setenv("_HERMES_GATEWAY", "1")
     monkeypatch.setenv("OPENAI_API_KEY", "default-action-provider-key")
     monkeypatch.setattr(_web_server_gateway, "_ACTION_LOG_DIR", tmp_path)
@@ -1099,6 +1119,7 @@ def test_spawn_hermes_action_records_a_failed_spawn_and_reraises(monkeypatch, tm
     started-header) and still raises to the endpoint (#139592)."""
     import hermes_cli.web_server as ws
 
+    _stub_store_python(monkeypatch, tmp_path)
     monkeypatch.setattr(_web_server_gateway, "_ACTION_LOG_DIR", tmp_path)
     monkeypatch.setattr(_web_server_gateway, "_ACTION_PROCS", {})
 
@@ -1125,6 +1146,7 @@ def test_named_profile_action_isolates_parent_env_and_loads_target_env(monkeypat
     from hermes_cli import env_loader
     import hermes_cli.web_server as ws
 
+    _stub_store_python(monkeypatch, tmp_path)
     user_home = tmp_path / "user"
     default_home = user_home / ".hermes"
     target_home = default_home / "profiles" / "verifier"

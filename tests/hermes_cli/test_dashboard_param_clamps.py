@@ -24,6 +24,12 @@ def client(tmp_path, monkeypatch):
     from hermes_cli import web_server
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_session
+    # web_server is a process-global module and bakes _SESSION_TOKEN at first
+    # import. When another test module (e.g. test_web_server.py) imported it
+    # first without this env var, a random token was minted and the env var
+    # below no longer controls auth — an order-dependent 401 for every request
+    # here. Pin the module token to the same value the client sends.
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", "clamp-test-token")
 
     # The owner initializes storage, not GET requests or an unrelated lifespan.
     with open_persistence(profile_scope()) as store:
