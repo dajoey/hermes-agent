@@ -462,6 +462,20 @@ class TestGatewayStopCleanup:
         monkeypatch.setattr(gateway_cli, "supports_systemd_services", lambda: True)
         monkeypatch.setattr(gateway_cli, "get_systemd_unit_path", lambda system=False: unit_path)
 
+        # The bare `stop` path probes LIVE host state before reaching the
+        # systemd arm: inside-gateway self-refusal, profile lifecycle, live
+        # gateway PIDs + host-multiplexer ownership, live session work, and
+        # the s6 supervisor. Leaving any of those real makes the test read
+        # this host's actual gateway/records — on a machine that RUNS a
+        # gateway it flakes under parallel load (the probes go slow/empty and
+        # flip the branch). Isolate the routing under test.
+        from hermes_cli import gateway_lifecycle_guards, gateway_profile_lifecycle
+        monkeypatch.setattr(gateway_cli, "_refuse_from_inside_gateway", lambda verb, reason: None)
+        monkeypatch.setattr(gateway_profile_lifecycle, "profile_lifecycle", lambda command, args: False)
+        monkeypatch.setattr(gateway_cli, "find_gateway_pids", lambda *a, **k: [12345])
+        monkeypatch.setattr(gateway_lifecycle_guards, "refuse_while_sessions_live", lambda *a, **k: None)
+        monkeypatch.setattr(gateway_cli, "_dispatch_via_service_manager_if_s6", lambda action: False)
+
         service_calls = []
         kill_calls = []
 

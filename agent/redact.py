@@ -1565,7 +1565,15 @@ def _assignment_sub(render, *, check_keyword: bool):
         groups = m.groups()
         if not _should_redact_assignment(groups[0], groups[-1], check_keyword=check_keyword):
             return m.group(0)
-        return render(groups)
+        # An optional group that did not participate comes back as None from
+        # re, and interpolating it into the render bakes a literal "None"
+        # around the mask (``NAME=None***None``). The mask-writeback guards
+        # (config_credential_values) do not recognize the contaminated shape,
+        # so the redacted display could be saved back as a "credential".
+        # Render '' instead — the pre-2026-09-11 regexes always matched the
+        # quote group (empty string when unquoted), which is the shape the
+        # write-back guards were built against.
+        return render(tuple("" if g is None else g for g in groups))
     return _sub
 
 

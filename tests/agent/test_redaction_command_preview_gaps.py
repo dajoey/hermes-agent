@@ -157,6 +157,48 @@ class TestExistingSurfacesStillMasked:
         assert "ghp_ABCDEFGHIJK" not in args["command"][:60]
 
 
+class TestOptionalQuoteGroupNoneLeak:
+    """Unquoted assignments rendered literal ``None`` around the mask.
+
+    The 2026-09-11 regex change made the assignment quote groups truly
+    optional; a group that did not participate comes back None from re, and
+    the render f-strings interpolated it, baking a literal "None" on both
+    sides of the mask instead of the pre-change empty quotes. The
+    mask-writeback guards (hermes_cli.config_credential_values) do not
+    recognize the contaminated shapes, so a redacted display could be saved
+    back into a credential field without refusal (kanban t_28dd8f7b).
+    """
+
+    def test_unquoted_env_assign_no_none_leak(self):
+        name = "SUDO_" + "PASS" + "WORD"
+        pw = "correct-horse-" + "battery9"
+        out = redact_sensitive_text(f"{name}={pw}", force=True)
+        assert "None" not in out, out
+        assert pw not in out, out
+        # Exact shape: the whole value became ONE mask, no stray text.
+        assert out == f"{name}=" + out.split("=", 1)[1]
+        assert "***" in out
+
+    def test_unquoted_cfg_colon_no_none_leak(self):
+        pw = "correct-horse-" + "battery9"
+        out = redact_sensitive_text(f"token: {pw}", force=True)
+        assert "None" not in out, out
+        assert pw not in out, out
+
+    def test_short_token_no_none_leak(self):
+        # A short value masks to bare ``***`` — the ``None***None`` leak shape.
+        out = redact_sensitive_text("SLACK_BOT_TOKEN=xoxb-1", force=True)
+        assert "None" not in out, out
+
+    def test_quoted_assign_still_renders_quotes(self):
+        pw = "correct-horse-" + "battery9"
+        out = redact_sensitive_text(f'AUTH="Bearer {pw}"', force=True)
+        assert "None" not in out, out
+        assert pw not in out, out
+        # The quote group renders as actual quote characters, not as the word None.
+        assert '"' in out
+
+
 class TestBareCodeAssignments:
     """Bare ``token = "<opaque>"`` source assignments — secops kanban t_55cbb9fe.
 
