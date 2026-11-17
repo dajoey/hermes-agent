@@ -260,3 +260,79 @@ def test_running_kanban_workers_hold_a_restart_wait_only_inside_the_bound(board)
     assert [u["id"] for u in kanban_units(runner, NOW)] == ["t_busy"]
     assert kanban_units(SimpleNamespace(_kanban_drain_deadline=NOW - 1), NOW) == []
     assert kanban_units(SimpleNamespace(), NOW) == []  # not in a restart wait
+
+
+# --- the restarted gateway retires a marker its killed CLI left behind --------------------
+
+def _write_pause_from_a_dying_cli():
+    """The cgroup-internal restart (card t_a40a8dd7): the CLI writes the claim-pause marker,
+    then systemd's stop kills its own cgroup tree before ``remove_claim_pause`` ever runs.
+    Writes the marker from a real subprocess and lets it exit, so the recorded writer pid is
+    provably gone. Returns the marker's payload."""
+    import os
+    import subprocess
+    import sys
+    from hermes_cli.kanban_db import kanban_home
+    from hermes_cli.kanban_platform_faults import _PAUSE_FILE
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "from hermes_cli.kanban_platform_faults import write_claim_pause; write_claim_pause('restart', 900)"],
+        env={**os.environ},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads((kanban_home() / _PAUSE_FILE).read_text())
+
+
+def test_an_orphaned_restart_marker_is_retired_by_the_restarted_gateway(board, all_assignees_spawnable, monkeypatch):
+    """Fails before the fix: the CLI died mid-restart inside the gateway unit's cgroup, so the
+    marker froze new claims until ``started_at + drain + PAUSE_MARKER_ORPHAN_SECONDS`` (~45 min).
+    The restarted gateway (a process started after the marker) retires it on its first
+    dispatcher tick instead, moving it to the last-pause record so the window stays classifiable."""
+    from hermes_cli import kanban_platform_faults as pf
+    from hermes_cli.kanban_db import kanban_home
+    tid = kb.create_task(board.conn, title="frozen by the orphan", assignee="fan")
+    spawned: list[str] = []
+
+    def spawn(task, workspace, board=None):
+        spawned.append(task.id)
+
+    marker = _write_pause_from_a_dying_cli()
+    started = int(marker["started_at"])
+    assert pf.claim_pause_active() is not None  # the freeze the incident saw
+    # The gateway that boots after the restart started AFTER the marker was written.
+    monkeypatch.setattr(pf, "process_start_time", lambda pid=None: started + 5)
+    kbd.dispatch_once(board.conn, spawn_fn=spawn)
+    assert spawned == [tid] and board.state(tid)["status"] == "running"  # claims resume on the first tick
+    assert not (kanban_home() / pf._PAUSE_FILE).exists()
+    record = json.loads((kanban_home() / pf._LAST_PAUSE_FILE).read_text())
+    assert record["reason"] == "restart" and record["ended_at"] >= started
+    assert pf.in_pause_window(now=started + 10)  # the window survives for fault classification
+
+
+def test_the_gateway_does_not_retire_a_pause_its_writer_still_holds(board):
+    """A restart CLI outside the unit's cgroup survives the stop and lifts the pause itself."""
+    from hermes_cli import kanban_platform_faults as pf
+    marker = pf.write_claim_pause("restart", 900)
+    assert pf.retire_orphaned_restart_pause(gateway_started_at=marker["started_at"] + 5) is None
+    assert pf.claim_pause_active() is not None
+    pf.remove_claim_pause()
+
+
+def test_the_gateway_does_not_retire_a_pause_before_the_restart_completed(board):
+    """While the drain runs the gateway process predates the marker: the CLI may still be
+    mid-restart, and retiring then would unpause claims during the restart itself."""
+    from hermes_cli import kanban_platform_faults as pf
+    marker = _write_pause_from_a_dying_cli()
+    assert pf.retire_orphaned_restart_pause(gateway_started_at=marker["started_at"] - 5) is None
+    assert pf.claim_pause_active() is not None
+
+
+def test_a_non_restart_marker_is_never_retired(board):
+    from hermes_cli import kanban_platform_faults as pf
+    marker = pf.write_claim_pause("not-a-restart", 900)
+    assert pf.retire_orphaned_restart_pause(gateway_started_at=marker["started_at"] + 5) is None
+    assert pf.claim_pause_active() is not None
+    pf.remove_claim_pause()

@@ -19,11 +19,17 @@ The claim-pause marker (``<kanban home>/.kanban_claim_pause.json``) is written b
 path before it signals the gateway and removed after the restart; while it is active no
 dispatcher claims new work. Removal leaves ``.kanban_claim_pause.last.json`` behind so a worker
 killed at the drain bound and reclaimed by the NEW gateway still falls inside the window.
+
+When the CLI itself runs inside the gateway unit's cgroup, systemd's stop kills it mid-restart
+and the removal never happens; the restarted gateway then retires the orphaned marker on its
+first dispatcher tick (``retire_orphaned_restart_pause``) so the freeze lasts seconds, not
+``drain_seconds + PAUSE_MARKER_ORPHAN_SECONDS``.
 """
 from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -147,13 +153,76 @@ def _number(value: Any, default: float) -> float:
 
 def write_claim_pause(reason: str, drain_seconds: int, *, home: Optional[Path] = None) -> dict:
     """Pause new dispatcher claims (every dispatcher reading this kanban home) until removed."""
-    marker = {"reason": reason, "started_at": int(time.time()), "drain_seconds": int(drain_seconds)}
+    marker: dict[str, Any] = {
+        "reason": reason, "started_at": int(time.time()), "drain_seconds": int(drain_seconds)}
+    # Writer identity lets the restarted gateway tell a CLI that died mid-restart (orphan) from
+    # one that survived outside the unit's cgroup and will lift the pause itself.
+    proc_start = process_start_time()
+    if proc_start is not None:
+        marker["writer_pid"] = os.getpid()
+        marker["writer_started_at"] = proc_start
     path = pause_marker_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(marker), encoding="utf-8")
     tmp.replace(path)
     return marker
+
+
+def process_start_time(pid: Optional[int] = None) -> Optional[float]:
+    """Epoch seconds when ``pid`` (default: this process) started, or None when that cannot be
+    determined (non-Linux, /proc entry already gone)."""
+    try:
+        pid = os.getpid() if pid is None else pid
+        # Field 22 of /proc/<pid>/stat is the start time in clock ticks; the comm field may
+        # contain spaces and parens, so parse from the last ') '.
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[1].split()
+        ticks = float(fields[19])
+        btime = float(next(line for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines()
+                           if line.startswith("btime ")).split()[1])
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _writer_gone(marker: Mapping[str, Any]) -> bool:
+    """True when the marker's writer CLI is provably no longer the process that wrote it
+    (its /proc entry is gone, or the pid was reused by a different start time). A marker with
+    no recorded writer identity (legacy) defers to the gateway-started check alone."""
+    pid = marker.get("writer_pid")
+    if not isinstance(pid, int):
+        return True
+    wrote_at = _number(marker.get("writer_started_at"), -1.0)
+    now_start = process_start_time(pid)
+    if now_start is None:
+        return True  # no /proc entry: the writer is dead
+    return wrote_at < 0 or abs(now_start - wrote_at) > 1.0
+
+
+def retire_orphaned_restart_pause(*, now: Optional[float] = None, home: Optional[Path] = None,
+                                  gateway_started_at: Optional[float] = None) -> Optional[dict]:
+    """Retire a ``reason=restart`` marker whose restart already completed but whose writer CLI
+    died before it could lift the pause (the cgroup-internal restart: the CLI ran inside the
+    gateway unit's own cgroup, so systemd's stop killed it mid-restart). Called from the
+    dispatcher before each pause check: when the running gateway started AFTER the marker was
+    written and the writer CLI is provably gone, the marker moves to the last-pause record
+    (``ended_at=now``) so new claims resume immediately while the window stays classifiable.
+    Returns the retirement record, or None when nothing was retired — including the two cases
+    that must keep pausing: the gateway predates the marker (the CLI may still be mid-drain)
+    and the writer CLI is still alive (it lifts the pause itself). An unreadable marker is
+    never retired; the fail-safe in :func:`claim_pause_active` is untouched."""
+    marker = _read_marker(pause_marker_path(home))
+    if marker is None or marker.get("reason") != "restart":
+        return None
+    now = time.time() if now is None else now
+    started = _number(marker.get("started_at"), now)
+    if gateway_started_at is None:
+        gateway_started_at = process_start_time()
+    if gateway_started_at is None or gateway_started_at <= started:
+        return None  # the restart has not completed (or cannot be proven)
+    if not _writer_gone(marker):
+        return None  # the writer CLI survived and will lift the pause itself
+    return remove_claim_pause(home=home)
 
 
 def remove_claim_pause(*, home: Optional[Path] = None) -> Optional[dict]:

@@ -2561,7 +2561,11 @@ def _dispatch_once_locked(
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
         platform_fault_limit=platform_fault_limit,
     )
-    from hermes_cli.kanban_platform_faults import claim_pause_active
+    from hermes_cli.kanban_platform_faults import claim_pause_active, retire_orphaned_restart_pause
+    # A restart marker whose writer CLI died mid-restart (the CLI ran inside the gateway unit's
+    # own cgroup) would otherwise freeze new claims until drain + PAUSE_MARKER_ORPHAN_SECONDS;
+    # the restarted gateway retires it here before the pause check reads it.
+    retire_orphaned_restart_pause()
     pause = claim_pause_active()
     if pause is not None:
         # A restart is draining in-flight workers: reclaim and promote, but claim nothing new.
