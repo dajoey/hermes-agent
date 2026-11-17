@@ -977,8 +977,11 @@ class TestToolsConfigEndpoints:
     def _setup(self, _isolate_hermes_home):
         self.client, self.header = _client()
 
-
-    def test_save_env_writes_key_and_validates_allowlist(self):
+    def test_save_env_writes_key_and_validates_allowlist(self, monkeypatch, tmp_path):
+        # The config GET's Nous-feature resolution walks the local-browser chain
+        # (chromium_executable -> pm store stat); pin it to tmp_path so the
+        # guard never sees the real home when this checkout IS ~/.hermes.
+        _stub_chromium_executable(monkeypatch, tmp_path)
         from hermes_cli.config import get_env_value
 
         cfg = self.client.get("/api/tools/toolsets/web/config").json()
@@ -1015,6 +1018,28 @@ class TestToolsConfigEndpoints:
 # ---------------------------------------------------------------------------
 # _spawn_hermes_action env scrubbing (#52470)
 # ---------------------------------------------------------------------------
+
+def _stub_chromium_executable(monkeypatch, tmp_path):
+    """Pin browser_runtime.chromium_executable to a tmp_path binary.
+
+    This checkout can BE the Hermes home (the dashboard-admin suite runs inside
+    ~/.hermes), so the web toolset config panel's Nous-feature resolution
+    (get_nous_subscription_features -> _browser_feature ->
+    _local_browser_runnable) calls browser_runtime.chromium_executable, whose
+    pm.installed_package("chromium") stats the real home's store
+    (~/.hermes/tools/chromium-1248/), and tests/home_io_guard.py rightly
+    refuses. On a checkout outside the home the same call is harmless, which is
+    why upstream CI stays green. The test asserts on the provider matrix and
+    the env-key allowlist, not on browser availability, so a tmp binary path
+    is enough.
+    """
+    from hermes_cli import browser_runtime
+
+    monkeypatch.setattr(
+        browser_runtime, "chromium_executable",
+        lambda *a, **kw: str(tmp_path / "chromium" / "bin" / "chromium"),
+    )
+
 
 def _stub_store_python(monkeypatch, tmp_path):
     """Pin the launcher's store-python resolution to tmp_path.
