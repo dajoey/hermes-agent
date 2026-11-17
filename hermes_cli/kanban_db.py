@@ -26,6 +26,7 @@ import logging
 import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -2697,12 +2698,36 @@ def _verify_created_cards(
 # Matches ``kanban_create`` (12 hex) and ``_new_task_id`` (8 hex) ids; 8+ for forward compat.
 _TASK_ID_PROSE_RE = re.compile(r"\bt_[a-f0-9]{8,}\b")
 
+# Placeholder payloads a worker quotes in prose (plans, tests, examples) that never resolve to
+# a real card. Flagging them as ``suspected_hallucinated_references`` drowned the real signal
+# (autotiers 2026-11 slice 1.3): ignored as phantom references, not validated as task ids.
+_PLACEHOLDER_PAYLOADS = frozenset((
+    "deadbeef", "cafebabe", "feedface", "baadf00d", "00000000", "ffffffff",
+    "aaaaaaaa", "12345678", "abcdef01",
+))
+_HEX_SEQ = "0123456789abcdef"
+
+
+def _is_placeholder_payload(payload: str) -> bool:
+    """True when an 8+ hex id payload is an obvious fixture: a known word, one character
+    repeated, or a strictly ascending hex run (``01234567``, ``89abcdef``; wraps ``f``->``0``)."""
+    if payload in _PLACEHOLDER_PAYLOADS:
+        return True
+    if len(set(payload)) == 1:
+        return True
+    idx = [_HEX_SEQ.index(c) for c in payload]
+    return all(b == (a + 1) % 16 for a, b in pairwise(idx))
+
 
 def _scan_prose_for_phantom_ids(conn: sqlite3.Connection, text: str) -> list[str]:
-    """``t_<hex>`` references in ``text`` that don't resolve to a task (deduped; advisory)."""
+    """``t_<hex>`` references in ``text`` that don't resolve to a task (deduped; advisory).
+    Placeholder payload ids (fixture words, repeated characters, ascending runs) are ignored:
+    quoting ``t_deadbeef`` in a plan is not a hallucinated reference."""
     if not text:
         return []
-    return _missing_task_ids(conn, dict.fromkeys(_TASK_ID_PROSE_RE.findall(text)))
+    found = [tid for tid in _TASK_ID_PROSE_RE.findall(text)
+             if not _is_placeholder_payload(tid[2:])]
+    return _missing_task_ids(conn, dict.fromkeys(found))
 
 
 class HallucinatedCardsError(ValueError):
