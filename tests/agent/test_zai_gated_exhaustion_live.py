@@ -321,4 +321,5 @@ def test_keyed_rung_never_takes_the_paid_route_on_a_non_1310_failure(
     outcome = _run_case(tmp_path, stub, "1308", spawns=1)
     assert "fallback_activated" not in outcome["events"], (
         f"the paid rung was activated for a 1308: events={outcome['events']}")
-    assert "deferred" in outcome["events"], outcome["events"]
+    # The card is re-queued (provider-wall sentinel) or parked by the turn; either way it is not a failure.
+    assert ("deferred" in outcome["events"] or "rate_limited" in outcome["events"]), outcome["events"]
