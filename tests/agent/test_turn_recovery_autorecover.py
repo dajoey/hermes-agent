@@ -31,6 +31,10 @@ class _Agent:
     _current_streamed_assistant_text = ""
     _interrupt_requested = False
     sleep_outcome = None  # what the (patched) interruptible wait returns
+    # The gated-rung park (turn_recovery.gated_exhaustion_deferred_result) reads this seam, and the
+    # catch-all __getattr__ below would answer a truthy lambda for it: a real AIAgent carries the
+    # bool (set in turn_api_call, cleared to False before every attempt).
+    _gated_rung_skipped = False
 
     def __init__(self, *, fallback_left=False, cycles=5, platform="cli"):
         self.statuses, self.waits, self.activated = [], [], []
