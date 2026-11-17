@@ -292,6 +292,15 @@ def test_gated_exhaustion_parks_the_card_instead_of_failing_it(
     # without counting a failure. Both leave it retryable; neither is a failure.
     assert ("deferred" in outcome["events"] or "rate_limited" in outcome["events"]), (
         f"{what} produced neither a deferral nor a provider-wall requeue: {outcome['events']}")
+    print(
+        f"CASE {mode:<5} stub_hits={outcome['stub_hits']:<3} status={final['status']:<7} "
+        f"consecutive_failures={final['consecutive_failures']} not_before={final['not_before']} "
+        f"spawns={len(outcome['snapshots'])} runs={outcome['runs']} "
+        f"events={[e for e in outcome['events'] if e in ('deferred', 'rate_limited', 'crashed', 'blocked', 'gave_up')]}"
+    )
+    for line in outcome["log_tail"]:
+        if "Gated" in line or "Deferred" in line or "gated" in line:
+            print("   log:", line)
     assert all(s["consecutive_failures"] == 0 and s["status"] not in FAILING_STATUSES
                for s in outcome["snapshots"]), (
         f"a spawn left the card failing: {outcome['snapshots']}")
