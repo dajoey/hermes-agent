@@ -1756,6 +1756,10 @@ class TestProfileArg:
         monkeypatch.setenv("HERMES_HOME", str(profile_dir))
         monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: profile_dir)
         monkeypatch.setattr(gateway_cli, "get_python_path", lambda: "/usr/bin/python3")
+        # A host with a real tool store resolves the launcher path instead of the python= arg
+        # (installation_command's branch); pin the no-store branch so the assertions below hold
+        # on developer hosts too, not just on store-less CI.
+        monkeypatch.setattr("hermes_cli._launchers.resolve_store_python", lambda *a, **k: None)
 
         plist = gateway_cli.generate_launchd_plist()
         program_args = plistlib.loads(plist.encode("utf-8"))["ProgramArguments"]
@@ -1783,6 +1787,9 @@ class TestProfileArg:
         monkeypatch.setenv("HERMES_HOME", str(profile_dir))
         monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: profile_dir)
         monkeypatch.setattr(gateway_cli, "get_python_path", lambda: str(profile_dir / "bin dir" / "python"))
+        # Pin the no-store branch (see test_launchd_plist_wraps_gateway_stderr_with_timestamps):
+        # a real tool store would resolve the launcher path and ignore the python= arg.
+        monkeypatch.setattr("hermes_cli._launchers.resolve_store_python", lambda *a, **k: None)
 
         program_args = plistlib.loads(gateway_cli.generate_launchd_plist().encode("utf-8"))["ProgramArguments"]
         argv = _osascript_exec_argv(program_args)

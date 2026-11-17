@@ -178,6 +178,14 @@ class HomeIOGuard:
             # metadata stats under an installs/ or tools/ store segment and its reads and
             # listings under the tools/ store are exempt: they read no Hermes state — writes
             # and deletions arrive here destructive and still fail.
+            # ``hermes_cli._launchers.resolve_store_python`` / ``_store_python``
+            # (``get_python_path`` for generated service units, launcher staging) resolve the
+            # store interpreter a unit will exec: they stat and read the store's
+            # ``facts.json`` and stat the recorded interpreter binary. ``hermes_cli.gateway.
+            # _pm_managed_node_dirs`` reads the target home's store ``facts.json`` via
+            # ``pm.lock.Facts`` and existence-checks the recorded dirs it hands a unit as
+            # PATH entries. These read PM's package registry, not Hermes state — the same
+            # non-destructive installs/tools conditions below apply to them.
             if not destructive and self._called_from_owner_discovery() and (
                     (metadata and (f"{os.sep}installs{os.sep}" in absolute
                                    or f"{os.sep}tools{os.sep}" in absolute
@@ -246,6 +254,12 @@ class HomeIOGuard:
             if (pm_module(filename, "environments.py") and name == "owning_home_root") \
                     or (pm_module(filename, "install.py") and name == "_installed_location") \
                     or (pm_module(filename, "user_facing.py") and name == "user_facing_path") \
+                    or (name in ("_store_python", "resolve_store_python")
+                        and os.path.basename(filename) == "_launchers.py"
+                        and os.path.basename(os.path.dirname(filename)) == "hermes_cli") \
+                    or (name == "_pm_managed_node_dirs"
+                        and os.path.basename(filename) == "gateway.py"
+                        and os.path.basename(os.path.dirname(filename)) == "hermes_cli") \
                     or (name == "_managed_runtime_path_entries"
                         and os.path.basename(filename) == "local.py"
                         and os.path.basename(os.path.dirname(filename)) == "environments"
