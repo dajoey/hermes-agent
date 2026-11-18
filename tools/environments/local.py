@@ -20,6 +20,7 @@ from pathlib import Path
 from hermes_constants import get_process_hermes_home
 from tools.environments.base import BaseEnvironment, _SHELL_ENV_NAME_RE
 from tools.environments.base_output import _pipe_stdin
+from tools.environments.local_memory_scope import KILLED_EXIT_CODES, killed_hint, memory_scoped
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, release_process_groups
 from gateway.bridged_env import BRIDGED_ENV_MARKER_PREFIX, bridged_env_digest, drop_bridge_markers
@@ -1293,6 +1294,9 @@ class LocalEnvironment(BaseEnvironment):
             cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
+        # Under a systemd unit the command gets its own memory-capped scope (it execs in place, so
+        # the pid/group below are the command's): a runaway call is OOM-killed alone, not the unit.
+        args, run_env, memory_ceiling_mb = memory_scoped(args, run_env)
         # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
         # its group to the owner-death supervisor and _wait_for_process releases it.
         try:
@@ -1322,6 +1326,7 @@ class LocalEnvironment(BaseEnvironment):
             # platform, macOS included.
             from gateway.status import get_process_start_time
             proc._hermes_pgid_start = get_process_start_time(proc.pid)
+        proc._hermes_memory_ceiling_mb = memory_ceiling_mb
         if stdin_data is not None:
             _pipe_stdin(proc, stdin_data)
         return proc
@@ -1333,13 +1338,17 @@ class LocalEnvironment(BaseEnvironment):
         (``ProcessRegistry.adopt_local`` clears ``_hermes_owned_pgid``). The secret hand-off reader
         is joined first, so the next command sees what this one exported."""
         try:
-            return super()._wait_for_process(proc, *args, **kwargs)
+            result = super()._wait_for_process(proc, *args, **kwargs)
         finally:
             if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
                 reader.join(timeout=2)
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                 proc._hermes_owned_pgid = None
                 release_process_groups([owned_pgid])
+        ceiling_mb = getattr(proc, "_hermes_memory_ceiling_mb", None)
+        if ceiling_mb and isinstance(result, dict) and result.get("returncode") in KILLED_EXIT_CODES:
+            result["output"] = f"{result.get('output') or ''}{killed_hint(ceiling_mb, result['returncode'])}"
+        return result
 
     def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
         """A long-lived process on this host: the same run environment as a command, owned so it and

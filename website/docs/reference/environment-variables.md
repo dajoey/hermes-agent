@@ -288,6 +288,8 @@ Exported env vars carry from one command to the next while on; the working direc
 | `TERMINAL_PERSISTENT_SHELL` | SSH backend: carry exported env vars between commands (default: `true`). Also settable via `terminal.persistent_shell` in config.yaml |
 | `TERMINAL_SSH_PERSISTENT` | SSH backend override; wins over `TERMINAL_PERSISTENT_SHELL` (default: follows it) |
 | `TERMINAL_LOCAL_PERSISTENT` | Local backend: carry exported env vars between commands (default: `true`) |
+| `TERMINAL_LOCAL_MEMORY_MAX_MB` | Local backend: lower the per-command memory ceiling, in MiB (can only tighten the built-in bound). Also settable via `terminal.local_memory_max_mb` |
+| `TERMINAL_LOCAL_MEMORY_SCOPE` | Local backend: `0`/`false` runs commands without their own memory-capped systemd scope (default: on under a systemd unit). Also settable via `terminal.local_memory_scope` |
 
 ## Egress proxy (sandbox-injected)
 

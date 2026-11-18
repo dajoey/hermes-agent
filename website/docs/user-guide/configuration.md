@@ -400,6 +400,24 @@ hermes_home = Path(os.environ["HERMES_HOME"])
 real_home = Path(os.environ.get("HERMES_REAL_HOME", os.environ["HOME"]))
 ```
 
+#### Local memory ceiling
+
+On Linux, when Hermes runs under a systemd unit (the gateway service, kanban workers), every
+local `terminal` command runs in its own transient `systemd-run --user --scope` with a memory
+ceiling, as background commands already do. A command that grows past it is killed alone and
+reports the kill in its output; the session and the rest of the unit keep running. Swap does not
+extend the ceiling. The built-in ceiling is the smallest of the unit's own `MemoryMax`, half of
+physical RAM and 6 GiB.
+
+```yaml
+terminal:
+  local_memory_max_mb: 4096   # lower the ceiling (never raises it above the built-in bound)
+  local_memory_scope: false   # turn the per-command scope off
+```
+
+The scope needs a reachable user systemd manager (`loginctl enable-linger <user>`); without one
+commands run unscoped. Interactive CLI use outside a systemd unit is never scoped.
+
 :::warning
 The agent has the same filesystem access as your user account. Use `hermes tools` to disable tools you don't want, or switch to Docker for sandboxing.
 :::
