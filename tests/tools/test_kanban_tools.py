@@ -686,15 +686,19 @@ def test_reclaim_loses_to_a_worker_registering_mid_sweep(monkeypatch, worker_env
     import os as _os
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db import claims as kb_claims
     from tools import kanban_tools as kt
 
-    real_terminate = kb._terminate_reclaimed_worker
+    # The sweep calls the name bound in ITS OWN module (``kanban_db/claims.py``), so the
+    # patch has to land there: patching the ``hermes_cli.kanban_db`` re-export leaves this
+    # hook inert, and then the sweep reclaims for a reason the test is not about.
+    real_terminate = kb_claims._terminate_reclaimed_worker
 
     def _register_then_terminate(*args, **kwargs):
         assert kt.register_current_worker_from_env() is True
         return real_terminate(*args, **kwargs)
 
-    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", _register_then_terminate)
+    monkeypatch.setattr(kb_claims, "_terminate_reclaimed_worker", _register_then_terminate)
     with kbc.connect_closing() as conn:
         _expire_claim(conn, worker_env)
         assert kb.release_stale_claims(conn) == 0
