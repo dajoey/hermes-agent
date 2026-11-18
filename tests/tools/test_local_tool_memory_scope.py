@@ -40,6 +40,15 @@ def _require_user_scope() -> None:
 def _run_python(env: LocalEnvironment, source: str) -> dict:
     path = os.path.join(env.get_temp_dir(), "mem_scope_probe.py")
     with open(path, "w", encoding="utf-8") as fh:
+        # Tag the kernel-visible comm before allocating so a deliberate ceiling kill
+        # reads "Killed process <pid> (mem-scope-test)" in the OOM report and stays
+        # excludable by log-error-watch.py's TEST_PROBE_EXCLUDE (same pattern as the
+        # herdr-oom-test probe, Helm joey-20261118-log-error-burst-jobunthree-journald-err-2).
+        # prctl(PR_SET_NAME) — a /proc/self/comm write is LSM-denied on this kernel.
+        fh.write(
+            "import ctypes as _ct\n"
+            "_ct.CDLL('libc.so.6', use_errno=True).prctl(15, b'mem-scope-test')\n"
+        )
         fh.write(source)
     return env.execute(f"{sys.executable} {path}", timeout=60)
 
