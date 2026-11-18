@@ -42,11 +42,12 @@ def build_kanban_policy(connection, params, config):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
-            if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
+            review_run = kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review'
+            if review_run:
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
             from gateway import kanban_sme  # local fork: the fleet's domain-expert skills (never raises)
-            skills = kanban_sme.with_sme(skills, task)
+            skills = kanban_sme.with_sme(skills, task, review=review_run)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path

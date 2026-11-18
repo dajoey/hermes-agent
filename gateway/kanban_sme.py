@@ -6,7 +6,9 @@ card's forced skills through with_sme(); the resolver's picks are appended. The 
 re-loaded when it changes, so the fleet can edit it without a gateway restart.
 
 Fail open: a missing, raising or malformed resolver leaves the skills exactly as they were. An explicit empty
-skills list on the card means none. HERMES_SME_OFF=1 disables; HERMES_SME_RESOLVER overrides the path
+skills list on the card means none; a review run gets none (sdlc-review alone governs a reviewer). A pick is kept
+only when the claiming profile's own skills dir has it (<profile home>/skills/sme/<name>/SKILL.md): profiles with a
+private skills dir cannot see the fleet experts, and a forced skill nobody can load would fail the run. HERMES_SME_OFF=1 disables; HERMES_SME_RESOLVER overrides the path
 (default ~/ops/sme_attach.py).
 """
 import importlib.util
@@ -40,22 +42,30 @@ def _load(path):
         return m
 
 
-def with_sme(skills, task):
+def _profile_skills(assignee):
+    from hermes_cli.profiles import resolve_profile_env
+    return Path(resolve_profile_env(assignee)) / 'skills'
+
+
+def with_sme(skills, task, *, review=False, skills_home=None):
     """The card's forced skills plus the fleet's expert picks (never raises)."""
     base = list(skills or ())
     try:
-        if os.environ.get('HERMES_SME_OFF') == '1':
+        if os.environ.get('HERMES_SME_OFF') == '1' or review:
             return base
         if task.skills is not None and len(task.skills) == 0:
             return base
+        home = Path(skills_home) if skills_home is not None else _profile_skills(task.assignee)
         path = _path()
         if not os.path.isfile(path):
             return base
-        picks = _load(path).skills_for(task.title or '', task.body or '', existing=list(task.skills or ()),
+        picks = _load(path).skills_for(task.title or '', task.body or '', existing=None if task.skills is None else list(task.skills),
                                        card_id=task.id)
         if not isinstance(picks, list):
             return base
-        return list(dict.fromkeys([*base, *(p for p in picks if isinstance(p, str) and _NAME.fullmatch(p))]))
+        keep = [p for p in picks if isinstance(p, str) and _NAME.fullmatch(p)
+                and (home / 'sme' / p / 'SKILL.md').is_file()]
+        return list(dict.fromkeys([*base, *keep]))
     except Exception:  # an expert is advice; never fail a claim over it
         logger.warning('kanban_sme: resolver failed for %s', getattr(task, 'id', '?'), exc_info=True)
         return base
