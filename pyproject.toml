@@ -573,6 +573,10 @@ dev = [
   "ty==0.0.89",
   "ruff==0.15.22",
   "setuptools==84.1.0",
+  # tests/hermes_cli/test_vault_key_cli.py + test_webhook_signature_cli.py
+  # import keyring; keep the dev group at the same reviewed version as the
+  # optional keychain extra above so the kanban sweep collects them.
+  "keyring==25.7.0",
 ] # starlette: CVE-2026-48710; setuptools: 84.1.0 (GHSA-xmj3-9gf7-h52w; torch >=2.13 requires setuptools 83+)
 # Native launcher and provider-catalog E2E dependencies belong in the test
 # environment, not the core runtime. Keep the Anthropic SDK at the same

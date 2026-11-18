@@ -983,7 +983,8 @@ def _gateway_main_pid() -> int:
         try:
             out = subprocess.run(
                 ["systemctl", "show", _GATEWAY_UNIT, "--property", "MainPID", "--value"],
-                capture_output=True, text=True, timeout=10, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=10, check=False,
             )
             pid = int(out.stdout.strip() or "0")
             _gateway_main_pid_cache = pid if pid > 0 else -1

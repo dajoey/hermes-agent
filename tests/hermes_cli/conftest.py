@@ -5,6 +5,24 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_systemd_unit_env(monkeypatch):
+    """Scrub the systemd unit marker the host may leak into the test process.
+
+    ``restart_safe_gateway_child_argv`` (and every dispatcher path through it)
+    keys on ``INVOCATION_ID``: the variable is set for the whole process tree of
+    any systemd unit, so running the suite from inside one (a systemd-run CI
+    runner, or a Hermes kanban worker spawned from the gateway service) makes
+    every test behave as if it were a managed gateway child — kanban spawn
+    helpers then demand restart-safe scopes and tasks without a current run id
+    raise "cannot create restart-safe systemd scope". A test that simulates a
+    systemd unit sets its own marker via ``monkeypatch.setenv`` after this
+    scrub, so each test controls the boundary explicitly (same convention as
+    the per-test scrub in ``test_apply_profile_override``).
+    """
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+
+
 @pytest.fixture
 def all_assignees_spawnable(monkeypatch):
     """Pretend every assignee maps to a real Hermes profile.

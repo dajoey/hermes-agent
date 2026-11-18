@@ -1190,7 +1190,8 @@ def _find_oom_kill_evidence(unit_name: str, reaped_at: float, *, timeout: float 
         since_ts = int(max(0, reaped_at - _OOM_KILL_EVIDENCE_LOOKBACK_SECONDS))
         proc = subprocess.run(
             ["journalctl", "-k", "--since", f"@{since_ts}", "-o", "cat", "--no-pager"],
-            capture_output=True, text=True, timeout=timeout, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, check=False,
         )
         if proc.returncode != 0:
             return None

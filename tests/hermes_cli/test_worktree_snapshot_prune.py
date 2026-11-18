@@ -148,7 +148,14 @@ def test_sweep_archives_idle_work_and_never_touches_live_kanban_or_young_trees(r
         _idle(tree)
     _idle(subagent, hours=30)                   # past the 24h hermes-made tier, inside 72h
     (deleted / "sub" / "x.py").unlink()         # the newest work: a deletion in a subdir
-    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=str(live_cwd))
+    # The sleeper holds the tree via cwd. On hosts where the suite's own
+    # processes come up dumpable=0 (sealed /proc: /proc/<pid>/cwd is root-owned
+    # and readlink raises EACCES even for same-uid readers), live detection
+    # falls back to attributing sealed pids through their cmdline; naming the
+    # cwd in argv keeps the I2 invariant testable there. On hosts with readable
+    # /proc links the /proc path hits first and the extra token is inert.
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(live_cwd)],
+                               cwd=str(live_cwd))
     try:
         worktree_ops._prune_stale_worktrees(str(repo))
     finally:
@@ -188,7 +195,11 @@ def test_a_tree_resumed_mid_sweep_is_never_removed(repo, monkeypatch, capsys):
             subprocess.run(["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, check=True)
             return arc
         (Path(wt_path) / "notes.md").write_text("edited during the snapshot\n", encoding="utf-8")
-        sleepers.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=str(second)))
+        # Sealed-/proc hosts attribute live pids via cmdline (see the sleeper
+        # note in test_sweep_archives_idle_work...): name the tree the process
+        # sits in so the I2 keep holds there too.
+        sleepers.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(second)],
+                                         cwd=str(second)))
         return arc
 
     monkeypatch.setattr(worktree_archive, "snapshot_worktree", snapshot_then_user_returns)

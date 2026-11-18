@@ -23,15 +23,27 @@ def isolated_kanban_home_with_profiles(monkeypatch):
         with open(os.path.join(test_home, "profiles", prof, "config.yaml"), "w") as fh:
             fh.write("{}\n")  # identity marker: a bare dir is not a profile
     monkeypatch.setenv("HERMES_HOME", test_home)
-    for mod in list(sys.modules.keys()):
-        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
+    # Purge imported hermes modules so re-imports bind the fresh HERMES_HOME,
+    # but restore the original module objects afterwards: deleting them for
+    # good rebinds every later test to NEW instances, which desyncs from
+    # references captured at collection time (see the longer note in
+    # test_kanban_cli_dispatch_passthrough.py).
+    saved_modules = {
+        mod: sys.modules[mod] for mod in list(sys.modules)
+        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants"
+    }
+    for mod in saved_modules:
+        del sys.modules[mod]
     from hermes_cli import kanban_db
     from hermes_cli import kanban_db_dispatch
     # The module purge above discards the conftest's memory-sample neutralizer;
     # re-apply it so the host's live memory pressure cannot cap this tick.
     monkeypatch.setattr(kanban_db_dispatch, "_system_memory_sample", dict)
     yield kanban_db
+    for mod in list(sys.modules):
+        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
+            del sys.modules[mod]
+    sys.modules.update(saved_modules)
 
 
 def _fake_spawn(*args, **kwargs):

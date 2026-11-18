@@ -23,10 +23,23 @@ def isolated_kanban_home(monkeypatch):
     test_home = tempfile.mkdtemp(prefix="kanban_cli_passthrough_")
     os.makedirs(os.path.join(test_home, "profiles", "default"), exist_ok=True)
     monkeypatch.setenv("HERMES_HOME", test_home)
-    for mod in list(sys.modules.keys()):
+    # Purge imported hermes modules so re-imports bind the fresh HERMES_HOME,
+    # but restore the original module objects afterwards: deleting them for
+    # good rebinds every later test to NEW instances, which desyncs from
+    # references captured at collection time — a string-based patch() then hits
+    # a different instance than the code under test (61 cross-test failures in
+    # the -k kanban sweep, e.g. decompose routing saw the real profile list).
+    saved_modules = {
+        mod: sys.modules[mod] for mod in list(sys.modules)
+        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants"
+    }
+    for mod in saved_modules:
+        del sys.modules[mod]
+    yield test_home
+    for mod in list(sys.modules):
         if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
             del sys.modules[mod]
-    yield test_home
+    sys.modules.update(saved_modules)
 
 
 def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, monkeypatch):

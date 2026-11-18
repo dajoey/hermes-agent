@@ -187,16 +187,17 @@ def run_task_executor(
 
         started = time.time()
         try:
-            proc = subprocess.run(  # noqa: S603 -- argv is a fixed list built above
+            proc = subprocess.run(
                 argv,
                 cwd=cwd if os.path.isdir(cwd) else None,
                 env=env,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 timeout=timeout_seconds,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
+                check=False,
             )
             stdout, stderr, rc, timed_out = proc.stdout, proc.stderr, proc.returncode, False
         except subprocess.TimeoutExpired as exc:
