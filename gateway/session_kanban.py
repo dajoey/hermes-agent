@@ -3,12 +3,59 @@ import asyncio
 import contextlib
 from contextlib import closing
 from dataclasses import asdict, replace
+import logging
 import threading
 import json
 from pathlib import Path
 import sqlite3
+from typing import Optional
 
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
+
+
+#: ``terminal.backend`` values that are internal aliases of another backend.
+_TERMINAL_BACKEND_ALIASES = {"managed_modal": "modal"}
+
+
+def _known_terminal_backends() -> Optional[frozenset]:
+    """Backend names this host can run: the built-ins plus registered plugins.
+
+    ``None`` when the registry cannot be read (a partial import during a
+    migration): the check is then skipped rather than failing every card.
+    """
+    try:
+        from agent.terminal_env_registry import BUILTIN_BACKEND_NAMES, plugin_backend_names
+        return frozenset(BUILTIN_BACKEND_NAMES) | frozenset(plugin_backend_names())
+    except Exception:
+        logger.warning("kanban: terminal backend registry unavailable; skipping override check", exc_info=True)
+        return None
+
+
+def apply_card_terminal_backend(policy, task):
+    """Bind the card's ``terminal_backend`` override into its session policy.
+
+    The profile's own ``terminal.backend`` is what every other card of that lane
+    gets; the card that names one gets that backend for its own session only, so
+    a host-dependent card runs on the host while its siblings stay sandboxed —
+    without moving the profile (and therefore every sibling card) to another
+    backend. The value is refused here, at session build, when no backend of that
+    name exists: a typo must fail the card loudly, not silently run it on the
+    profile's backend as if the pin had been honoured.
+    """
+    backend = str(getattr(task, "terminal_backend", None) or "").strip().lower()
+    if not backend:
+        return policy
+    known = _known_terminal_backends()
+    if known is not None and backend not in known and backend not in _TERMINAL_BACKEND_ALIASES:
+        raise RuntimeStoreError("invalid_kanban_terminal_backend")
+    terminal = json.loads(policy.terminal_json or "{}")
+    if str(terminal.get("TERMINAL_ENV") or "").strip().lower() == backend:
+        return policy
+    terminal["TERMINAL_ENV"] = backend
+    logger.info("kanban card %s pins terminal backend %s (profile %s)", task.id, backend, task.assignee)
+    return replace(policy, terminal_json=json.dumps(terminal, sort_keys=True))
 
 
 def build_kanban_policy(connection, params, config):
@@ -53,6 +100,7 @@ def build_kanban_policy(connection, params, config):
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
+    policy = apply_card_terminal_backend(policy, task)
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,

@@ -518,6 +518,12 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the profile's provider and will fail if it belongs "
                 "to a different one. Requires 'model'."
         )),
+        "terminal_backend": _prop("string", (
+                "Terminal backend for THIS card only — 'docker' to run the card in the "
+                "sandboxed container backend while the profile (and therefore its other "
+                "cards) stays on its own backend, or 'local' to keep a host-dependent card "
+                "on the host. Omit to use the profile's backend."
+        )),
     },
     ["title", "assignee"],
 )

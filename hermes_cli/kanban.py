@@ -373,6 +373,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
                 max_retries=max_retries, model_override=getattr(args, "model_override", None),
                 provider_override=getattr(args, "provider_override", None),
+                terminal_backend=getattr(args, "terminal_backend", None),
                 goal_mode=bool(getattr(args, "goal_mode", False)),
                 goal_max_turns=getattr(args, "goal_max_turns", None),
                 completion_contract=getattr(args, "completion_contract", None),
@@ -525,6 +526,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
     if task.model_override:
         _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
         field("model", f"{task.model_override}{_prov}")
+    if getattr(task, "terminal_backend", None):
+        field("terminal", f"{task.terminal_backend} (this card only)")
     # Effective retry threshold (task > config > default) explains auto-blocks.
     if task.max_retries is not None:
         print(f"  max-retries: {task.max_retries} (task)")
@@ -613,6 +616,24 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
         print(f"Set model override on {args.task_id}: {label} (applies on next dispatch)")
     else:
         print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
+    return 0
+
+
+def _cmd_set_terminal_backend(args: argparse.Namespace) -> int:
+    backend = getattr(args, "backend", None)
+    if backend is not None and backend.strip().lower() in {"none", "-", "null", ""}:
+        backend = None
+    try:
+        with kbc.connect_closing() as conn:
+            ok = kb.set_terminal_backend(conn, args.task_id, backend)
+    except (ValueError, RuntimeError) as exc:
+        return _err(f"kanban: {exc}", 2)
+    if not ok:
+        return _err(f"no such task: {args.task_id}")
+    if backend:
+        print(f"Set terminal backend {backend} on {args.task_id} (applies on the next turn)")
+    else:
+        print(f"Cleared terminal backend on {args.task_id} (the profile's backend applies)")
     return 0
 
 
@@ -1407,7 +1428,7 @@ _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
-    "set-executor": _cmd_set_executor, "executors": _cmd_executors,
+    "set-executor": _cmd_set_executor, "set-terminal-backend": _cmd_set_terminal_backend, "executors": _cmd_executors,
     "run-executor": _cmd_run_executor,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,

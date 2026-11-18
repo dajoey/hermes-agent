@@ -671,7 +671,8 @@ class DockerEnvironment(BaseEnvironment):
         shm_size: str = _DEFAULT_SHM_SIZE,
         shared_container_key: str = "",
         snap_compat: bool = False,
-        image_pinned: bool = False):
+        image_pinned: bool = False,
+        kanban_workspace: Optional[str] = None):
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
@@ -683,6 +684,10 @@ class DockerEnvironment(BaseEnvironment):
         self._task_id = task_id
         self._forward_env = _normalize_forward_env_names(forward_env)
         self._env = _normalize_env_dict(env)
+        # The Kanban card workspace bound at ``/workspace`` (None for every other container):
+        # its in-container path is published as ``$HERMES_KANBAN_WORKSPACE`` (see _mount_args).
+        self._kanban_workspace = kanban_workspace
+        self._kanban_workspace_env: dict[str, str] = {}
         self._init_unset_passthrough_names: tuple[str, ...] = ()
         self._container_id: Optional[str] = None
         self._init_env_values: dict[str, str] = {}
@@ -919,6 +924,13 @@ class DockerEnvironment(BaseEnvironment):
             volume_args = ["-v", f"{host_cwd_abs}:{bind_target}", *volume_args]
         elif workspace_explicitly_mounted and not existing_mount:
             logger.debug("Skipping docker cwd mount: /workspace already mounted by user config")
+        # A Kanban card's workspace: the bind above makes its files survive the container; this
+        # makes ``$HERMES_KANBAN_WORKSPACE`` mean something INSIDE the sandbox, where the host path
+        # the card's worker carries names nothing. ``_build_init_env_args`` merges these last so a
+        # forwarded host value cannot put the unusable host path back.
+        if getattr(self, "_kanban_workspace", None) and self.host_cwd_mount:
+            self._kanban_workspace_env = {"HERMES_KANBAN_WORKSPACE": self.host_cwd_mount}
+            self._env.update(self._kanban_workspace_env)
         return volume_args, writable_args
 
     def _attach_existing_container(self, task_label, profile_name, egress_label, network: bool) -> bool:
@@ -1076,6 +1088,8 @@ class DockerEnvironment(BaseEnvironment):
         exec_env = {**self._env, **passthrough_env}
         for name in unset_names:
             exec_env.pop(name, None)
+        # The card's own workspace path is authoritative inside the sandbox.
+        exec_env.update(getattr(self, "_kanban_workspace_env", {}))
         self._init_unset_passthrough_names = tuple(sorted(unset_names))
         self._init_env_values = dict(exec_env)
         return _name_only_env_args(exec_env)

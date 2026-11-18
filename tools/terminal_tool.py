@@ -723,6 +723,39 @@ def _session_workspace_mount_source(task_id: Optional[str]) -> Optional[str]:
     return candidate
 
 
+def _kanban_workspace_mount_source() -> Optional[str]:
+    """The Kanban card's workspace, when THIS process is that card's worker.
+
+    A card's workspace is the directory its files must survive in: the dispatcher
+    hands it to the worker as ``HERMES_KANBAN_WORKSPACE`` (the Kanban DB keeps it
+    under ``<kanban home>/kanban/workspaces/<card>``). A container backend has its
+    own filesystem, so without a bind of this directory a card that talks to
+    Docker writes into a tmpfs and the files are gone when the container ends.
+
+    Two conditions, both required: the variable names a real host directory that
+    is not already a path inside the sandbox, and this process IS the worker that
+    owns a card (``is_dispatcher_owned_worker_context`` — the codebase's one
+    definition of worker identity, which also covers spawned delegate children).
+    The second is what keeps a multiplexed process serving several sessions from
+    binding a card's workspace into another session's container: a plain
+    ``os.environ`` read is only trustworthy once the process is known to be a
+    card's own worker.
+    """
+    workspace = os.environ.get("HERMES_KANBAN_WORKSPACE", "").strip()
+    if not workspace:
+        return None
+    from agent.delegation_context import is_dispatcher_owned_worker_context
+
+    if not is_dispatcher_owned_worker_context():
+        return None
+    workspace = os.path.abspath(os.path.expanduser(workspace))
+    if not os.path.isdir(workspace):
+        return None
+    if any(workspace == root or workspace.startswith(root + "/") for root in ("/workspace", "/root")):
+        return None
+    return workspace
+
+
 def _resolve_task_host_cwd(config: dict[str, Any], task_id: Optional[str]) -> Optional[str]:
     """Host directory to bind-mount at ``/workspace`` for *task_id*'s container.
 
@@ -747,7 +780,16 @@ def _resolve_task_host_cwd(config: dict[str, Any], task_id: Optional[str]) -> Op
     back to the sanitized config cwd. The Windows bind, including when
     ``/workspace`` is already claimed, is the volume mount, not this override.
     """
-    if config.get("env_type") != "docker" or not config.get("docker_mount_cwd_to_workspace"):
+    if config.get("env_type") != "docker":
+        return None
+    # A Kanban card's workspace is mounted regardless of the profile-wide
+    # ``docker_mount_cwd_to_workspace`` flag: the card's files must land in the
+    # card's own workspace, and that flag is the profile's opinion about mounting the
+    # PROCESS cwd — a different decision, about a different directory.
+    card_workspace = _kanban_workspace_mount_source()
+    if card_workspace:
+        return card_workspace
+    if not config.get("docker_mount_cwd_to_workspace"):
         return None
     # Top-level CLI parent ("default") is a single-session process — legacy behavior.
     if not _docker_session_isolation_enabled() or _resolve_container_task_id(task_id) == "default":
@@ -914,6 +956,12 @@ def _get_env_config() -> dict[str, Any]:
         docker_forward_env, docker_volumes, docker_env, docker_extra_args, docker_shm_size = [], [], {}, [], "1g"
 
     cwd, host_cwd = _resolve_config_cwd(env_type, mount_docker_cwd)
+    if env_type == "docker" and not mount_docker_cwd:
+        # A Kanban card's workspace is its sandbox workspace: bind it and work in it,
+        # whether or not the profile opts into mounting the process cwd there.
+        card_workspace = _kanban_workspace_mount_source()
+        if card_workspace:
+            mount_docker_cwd, host_cwd, cwd = True, card_workspace, "/workspace"
 
     return {
         "env_type": env_type,

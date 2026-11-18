@@ -203,6 +203,11 @@ _SPECS = [
         _arg("--provider", dest="provider_override",
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
+        _arg("--terminal-backend", dest="terminal_backend", metavar="BACKEND",
+             help="Run THIS card's terminal tools on another backend than the profile's "
+                  "(local, docker, ssh, ...): the card's session binds it for the card's own "
+                  "turn only, so a host-dependent card runs on the host while its siblings "
+                  "stay in the profile's sandbox."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
@@ -278,6 +283,12 @@ _SPECS = [
              help="read-only | workspace-write | danger-full-access "
                   "(default: workspace-write). Cleared together with the executor."),
     ], help="Set or clear a task's coding executor (takes effect on the next dispatch)"),
+    _cmd("set-terminal-backend", [
+        _TASK_ID,
+        _arg("backend", nargs="?",
+             help="Terminal backend for this card only: local, docker, ssh, ... "
+                  "(or 'none' to clear the override and use the profile's backend)"),
+    ], help="Set or clear a card's terminal backend override (takes effect on the next turn)"),
     _cmd("executors", [_json_flag()],
          help="List the coding harnesses a card can declare, and whether each is installed"),
     _cmd("run-executor", [

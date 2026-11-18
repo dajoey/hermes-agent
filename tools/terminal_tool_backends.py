@@ -140,7 +140,7 @@ def _build_local_env(*, cwd, timeout, local_config=None, **_):
 
 def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
     from tools.terminal_tool import (_docker_session_isolation_enabled, _has_isolation_overrides,
-                                     _maybe_reap_docker_orphans)
+                                     _maybe_reap_docker_orphans, _kanban_workspace_mount_source)
     # One-shot reaper for labeled containers orphaned by prior Hermes processes that died before
     # atexit (SIGKILL / OOM / closed terminal); ``terminal.docker_orphan_reaper: false`` disables it.
     _maybe_reap_docker_orphans(cc)
@@ -152,7 +152,11 @@ def _build_docker_env(*, image, cwd, timeout, cc, task_id, host_cwd, **_):
     kwargs = {out: cc.get(key, default) for out, key, default in _DOCKER_KWARGS}
     if session_scoped:
         kwargs["persist_across_processes"] = False
+    # Only this card's own workspace counts: the bind source and the Kanban card
+    # workspace must be the same directory before the in-container variable is repointed.
+    card_workspace = _kanban_workspace_mount_source()
     docker_env_obj = _DockerEnvironment(image=image, cwd=cwd, timeout=timeout, task_id=task_id, host_cwd=host_cwd,
+                                        kanban_workspace=host_cwd if card_workspace and card_workspace == host_cwd else None,
                                         **_resources(cc), **kwargs)
     # Marker read by is_persistent_env(): a session-scoped container survives BETWEEN turns (skip
     # per-turn teardown) but is removed at session close / idle timeout. Test doubles may reject attrs.

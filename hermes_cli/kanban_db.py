@@ -660,6 +660,8 @@ class Task:
     executor: Optional[str] = None
     # Sandbox level for ``executor``; None resolves to workspace-write, never full access.
     executor_sandbox: Optional[str] = None
+    # Per-card terminal backend (``terminal.backend`` value); NULL = the profile's.
+    terminal_backend: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -698,7 +700,7 @@ _TASK_OPTIONAL_COLUMNS = (
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
     "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
-    "executor", "executor_sandbox",
+    "executor", "executor_sandbox", "terminal_backend",
 )
 
 
@@ -925,7 +927,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- nowhere else. Full access is NEVER the default: a card must ask for it
     -- explicitly. A harness that cannot enforce the requested level refuses
     -- the run instead of silently downgrading.
-    executor_sandbox     TEXT
+    executor_sandbox     TEXT,
+    -- Per-task terminal backend override (a ``terminal.backend`` value: local,
+    -- docker, ssh, ...). When set, the card's session binds this backend for its
+    -- own turn instead of the profile's configured ``terminal.backend``; other
+    -- cards of the same profile are untouched. NULL = the profile's backend.
+    terminal_backend     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1068,6 +1075,30 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     if provider and not model:
         raise ValueError("provider_override requires a model_override")
     return model, provider
+
+
+#: A card's ``terminal.backend`` value. Kept to the shape the terminal tool and
+#: the plugin registry accept; a value that names no known backend fails at
+#: session build with the backend's own message.
+_TERMINAL_BACKEND_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
+def _validate_terminal_backend(backend: Optional[str]) -> Optional[str]:
+    """Normalise the per-card terminal backend override.
+
+    Malformed values are rejected at write time: a card whose backend name is
+    nonsense must fail the ``create`` call, not the session build days later.
+    An unknown-but-well-formed name is allowed through — the plugin registry is
+    consulted on the host that runs the card, which need not be this process.
+    """
+    name = (backend or "").strip().lower() or None
+    if name is None:
+        return None
+    if not _TERMINAL_BACKEND_RE.match(name):
+        raise ValueError(
+            f"terminal_backend must be a backend name ([a-z][a-z0-9_]*), got {backend!r}"
+        )
+    return name
 
 
 def _validate_executor(
@@ -1266,6 +1297,7 @@ def create_task(
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
     executor: Optional[str] = None, executor_sandbox: Optional[str] = None,
+    terminal_backend: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1284,6 +1316,9 @@ def create_task(
     ``executor`` names a coding harness (``claude-code``/``codex``/``opencode``/
     ``agy``) instead of the built-in Hermes worker; ``executor_sandbox`` picks
     its containment level and defaults to workspace-scoped, never full access.
+    ``terminal_backend`` pins THIS card's terminal backend (the session binds it
+    for the card's own turn), so a host-dependent card runs outside the profile's
+    sandboxed lane without moving the whole profile.
     """
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
@@ -1292,6 +1327,7 @@ def create_task(
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     executor, executor_sandbox = _validate_executor(executor, executor_sandbox)
+    terminal_backend = _validate_terminal_backend(terminal_backend)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
@@ -1370,8 +1406,8 @@ def create_task(
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id, completion_contract,
-                        executor, executor_sandbox
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        executor, executor_sandbox, terminal_backend
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1381,7 +1417,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
-                        executor, executor_sandbox,
+                        executor, executor_sandbox, terminal_backend,
                     ),
                 )
                 for pid in parents:
@@ -1411,6 +1447,7 @@ def create_task(
                         "executor_sandbox": (
                             _executor_sandbox_for_event(executor, executor_sandbox)
                         ),
+                        "terminal_backend": terminal_backend,
                     },
                 )
                 if task_status == "blocked":
@@ -1661,6 +1698,20 @@ def set_reasoning_effort(conn: sqlite3.Connection, task_id: str, effort: Optiona
         conn, task_id, "UPDATE tasks SET reasoning_effort = ? WHERE id = ?", (effort,),
         "reasoning_effort_set", {"reasoning_effort": effort},
         ("reasoning_effort",), archived_msg="cannot set reasoning effort",
+    )
+
+
+def set_terminal_backend(conn: sqlite3.Connection, task_id: str, backend: Optional[str]) -> bool:
+    """Set (empty clears) the per-card terminal backend override.
+
+    Applies on the NEXT turn/dispatch, so it is settable while running: the
+    "this card must run on the host, not in the sandbox" recovery flow.
+    """
+    backend = _validate_terminal_backend(backend)
+    return _set_task_override(
+        conn, task_id, "UPDATE tasks SET terminal_backend = ? WHERE id = ?", (backend,),
+        "terminal_backend_set", {"terminal_backend": backend},
+        ("terminal_backend",), archived_msg="cannot set terminal backend",
     )
 
 
