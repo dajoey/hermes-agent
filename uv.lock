@@ -2592,6 +2592,7 @@ youtube = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "aiohttp" },
     { name = "debugpy" },
     { name = "httpx2" },
     { name = "keyring" },
@@ -2781,6 +2782,7 @@ provides-extras = ["uvloop", "anthropic", "exa", "firecrawl", "parallel-web", "d
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "aiohttp", specifier = "==3.14.5" },
     { name = "debugpy", specifier = "==1.8.22" },
     { name = "httpx2", specifier = "==2.15.1" },
     { name = "keyring", specifier = "==25.7.0" },
