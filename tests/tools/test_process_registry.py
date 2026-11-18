@@ -2231,6 +2231,78 @@ class TestSystemdCgroupIsolation:
         assert session.systemd_unit == ""
 
     @pytest.mark.platforms("linux")
+    def test_wraps_in_systemd_scope_for_managed_worker_identity(
+        self, registry, monkeypatch
+    ):
+        """A managed worker shares the gateway's cgroup but can never own the
+        gateway PID file, so the PID-ownership gate alone left its background
+        tool children unscoped in the gateway cgroup (t_1e31d4a6: one
+        worker's background scan grew to 46G anon and the global OOM kill
+        took the whole hermes-gateway unit down at 2026-11-18 02:22). A
+        ``python -m agent.managed_worker`` process must get the same
+        per-spawn scope the gateway main gives its own background spawns.
+        """
+        fake_popen, captured = self._fake_popen_capture()
+
+        monkeypatch.setenv("_HERMES_GATEWAY", "1")
+        monkeypatch.setenv("INVOCATION_ID", "gateway-unit-marker")
+        monkeypatch.setattr(
+            "gateway.status.get_running_pid",
+            lambda *, cleanup_stale=False: os.getpid() + 1,
+        )
+        monkeypatch.setattr(
+            "tools.process_registry._is_managed_worker_process",
+            lambda: True,
+        )
+        monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
+        monkeypatch.setattr(
+            "tools.process_registry._systemd_run_user_scope_available",
+            lambda: True,
+        )
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
+
+        with (
+            patch("subprocess.Popen", side_effect=fake_popen),
+            patch("threading.Thread", return_value=MagicMock()),
+            patch.object(registry, "_write_checkpoint"),
+        ):
+            session = registry.spawn_local("echo hello", cwd="/tmp")
+
+        argv = captured["argv"]
+        assert argv[0] == "/usr/bin/systemd-run", argv
+        assert "--user" in argv and "--scope" in argv, argv
+        assert session.systemd_unit == f"hermes-worker-{session.id}.scope"
+
+    @pytest.mark.platforms("linux")
+    def test_managed_worker_identity_check_parses_cmdline(self, monkeypatch, tmp_path):
+        """Identity comes from the process argv, not inheritable env markers:
+        terminal children and CLIs in the gateway tree inherit
+        ``_HERMES_GATEWAY``/``HERMES_SUPERVISED_CHILD`` (aa32e8114148) but do
+        not run ``agent.managed_worker``."""
+        from pathlib import Path as _Path
+
+        from tools.process_registry import _is_managed_worker_process
+
+        fake = tmp_path / "cmdline"
+        monkeypatch.setattr("tools.process_registry._SELF_CMDLINE_PATH", str(fake))
+
+        fake.write_bytes(b"/usr/bin/python3\0-m\0agent.managed_worker\0--x\0")
+        assert _is_managed_worker_process() is True
+
+        # The worker client proxy is NOT the tool runtime (its scope holds
+        # only the proxy; the managed worker runs in the gateway cgroup).
+        fake.write_bytes(b"python3\0-m\0hermes_cli.kanban_worker_client\0")
+        assert _is_managed_worker_process() is False
+
+        # A shell whose command merely mentions the module is not the worker.
+        fake.write_bytes(b"/bin/bash\0-lic\0python3 -m agent.managed_worker --help\0")
+        assert _is_managed_worker_process() is False
+
+        # argv matching is element-wise: '-managed_worker' is not '-m managed_worker'.
+        fake.write_bytes(b"/usr/bin/python3\0-m=agent.managed_worker\0")
+        assert _is_managed_worker_process() is False
+
+    @pytest.mark.platforms("linux")
     def test_systemd_post_spawn_failure_never_kills_gateway_process_group(
         self, registry, monkeypatch, _gateway_identity
     ):

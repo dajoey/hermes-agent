@@ -25,6 +25,10 @@ _IS_WINDOWS = platform.system() == "Windows"
 # (not merely "not Windows") so macOS and other POSIX platforms never touch systemd.
 # See #70716.
 _IS_LINUX = platform.system() == "Linux"
+
+# Overridable in tests: identity checks read this argv file (see
+# _is_managed_worker_process).
+_SELF_CMDLINE_PATH = "/proc/self/cmdline"
 from tools.environments.sandbox_scope import hosted_scope, producer_fields
 from tools.environments.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -334,6 +338,31 @@ def _is_supervised_gateway_process() -> bool:
     except Exception as exc:
         logger.debug("Could not verify supervised gateway process identity: %s", exc)
         return False
+
+
+def _is_managed_worker_process() -> bool:
+    """Whether this process is a per-session managed worker: spawned by the
+    gateway as ``python -m agent.managed_worker`` and sharing the gateway's
+    cgroup. Identity comes from argv, not inheritable markers — terminal children
+    and CLIs in the gateway tree inherit ``_HERMES_GATEWAY`` /
+    ``HERMES_SUPERVISED_CHILD`` (see _is_supervised_gateway_process), but do not
+    run the worker module. Element-wise argv match: a shell whose command text
+    merely mentions the module (``bash -lic 'python -m agent.managed_worker'``)
+    is not the worker. The worker *client* proxy
+    (``hermes_cli.kanban_worker_client``, the process the gateway main wraps in
+    ``hermes-worker-kanban-*.scope``) is not the tool runtime: the actual tool
+    execution runs in this worker process inside the gateway cgroup
+    (t_1e31d4a6), so it is exactly the process class that must scope its
+    background children.
+    """
+    if not _IS_LINUX:
+        return False
+    try:
+        with open(_SELF_CMDLINE_PATH, "rb") as fh:
+            parts = fh.read().split(b"\0")
+    except OSError:
+        return False
+    return b"-m" in parts and b"agent.managed_worker" in parts
 
 
 def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str) -> list[str]:
@@ -1127,7 +1156,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         gateway and its messaging control plane)."""
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
-        in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
+        # Managed workers share the gateway's cgroup but can never own the gateway
+        # PID file, so the PID-ownership gate alone left their background tool
+        # children unscoped there (t_1e31d4a6: a 46G background scan OOM-killed
+        # the whole hermes-gateway unit). The worker's own identity (argv) is the
+        # discriminator the inherited env markers cannot provide.
+        in_supervised_gateway = _IS_LINUX and (
+            _is_supervised_gateway_process() or _is_managed_worker_process())
         if in_supervised_gateway and _systemd_run_user_scope_available():
             session.systemd_unit = f"hermes-worker-{unit_suffix}.scope"
             return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
