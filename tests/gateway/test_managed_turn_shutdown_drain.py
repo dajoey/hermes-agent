@@ -70,3 +70,42 @@ def test_settlement_stops_a_silent_managed_worker_instead_of_waiting_unbounded(m
     assert task.done() and not task.cancelled() and task.result() == ''
     assert authority.pending_results['adm']['result']['interrupted'] is True
     assert authority._managed_workers == {}
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.asyncio
+async def test_drain_log_lines_name_the_managed_turns_the_drain_waited_on(tmp_path, caplog, monkeypatch):
+    """The drain waits on managed-worker turns, so the drain-done line and the timeout warning must
+    count them. A 'drain timed out ... 0 active agent(s)' line while the drain spent its whole budget
+    on a board worker misdirects every investigation (2026-11-20 nightly-report drain-timeout card)."""
+    import logging
+    import time as _time
+    from gateway.run_shutdown import GatewayShutdownMixin
+    from gateway.session_managed_worker import ManagedWorker
+    seen = tmp_path / 'controls'
+    child = subprocess.Popen([sys.executable, '-c', 'import sys; open(sys.argv[1], "wb").write(sys.stdin.buffer.readline())',  # noqa: ASYNC220 -- Popen returns immediately; the test drives the child through its handle
+                              str(seen)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    worker = ManagedWorker(child)
+    worker.writer.start()
+    runner, _adapter = make_restart_runner()
+    runner.session_authority = SimpleNamespace(sessions={}, _managed_workers={'s': worker})
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
+    ctx.started_at = _time.monotonic()
+
+    async def _noop(*args, **kwargs):
+        return []
+    monkeypatch.setattr("gateway.run.GatewayRunner._post_interrupt_grace_timeout", lambda self: 0.0)
+    monkeypatch.setattr("gateway.run.GatewayRunner._stop_kill_tool_subprocesses_off_loop", _noop)
+    runner._notify_interrupted_cron_jobs = _noop
+    try:
+        with caplog.at_level(logging.INFO, logger="gateway.run"):
+            await runner._stop_drain_active_work(0, ctx)
+            assert ctx.timed_out is True
+            assert "managed_at_start=1" in caplog.text
+            await runner._stop_interrupt_remaining_work(ctx)
+            assert "1 managed-worker turn(s)" in caplog.text
+        await asyncio.to_thread(child.wait, 10)
+        assert seen.read_bytes() == b'{"type":"stop"}\n'
+    finally:
+        await asyncio.to_thread(worker.close)
+    assert runner._active_work_count() == 0

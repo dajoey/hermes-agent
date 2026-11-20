@@ -1769,6 +1769,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _api_at_start = self._active_api_run_count()
         _deferred_at_start = ctx.deferred_count()
         _deleg_at_start = _active_async_delegation_count()
+        # Managed-worker turns (board workers, side admissions) ride the interactive deadline, so
+        # name them in every drain log line — a line reading "0 active agent(s)" while the drain
+        # spent its whole budget on one misdirects every investigation (2026-11-20 drain report).
+        _managed_at_start = managed_turn_count(self)
         # Cron floor clamped to the watchdog leash; getattr-guard for bare shutdown-path doubles.
         _cron_drain_cfg = getattr(self, "_cron_drain_timeout", DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT)
         # Under launchd the real leash is launchd's own exit timeout, not our watchdog
@@ -1780,20 +1784,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _cron_timeout = resolve_cron_drain_budget(
             timeout, _cron_drain_cfg, watchdog_delay=_cron_leash, elapsed=ctx.elapsed(),
         )
-        if (_cron_at_start or _api_at_start or _deleg_at_start) and _cron_timeout > timeout:
+        if (_cron_at_start or _api_at_start or _deleg_at_start or _managed_at_start) and _cron_timeout > timeout:
             logger.info(
-                "Shutdown drain: %d in-flight cron job(s), %d api_server run(s), %d background delegation(s) "
-                "— waiting up to %.0fs for them (cron_drain_timeout=%.0fs, restart_drain_timeout=%.0fs)",
-                _cron_at_start, _api_at_start, _deleg_at_start, _cron_timeout, _cron_drain_cfg, timeout,
+                "Shutdown drain: %d in-flight cron job(s), %d api_server run(s), %d background delegation(s), "
+                "%d managed-worker turn(s) — waiting up to %.0fs for them (cron_drain_timeout=%.0fs, restart_drain_timeout=%.0fs)",
+                _cron_at_start, _api_at_start, _deleg_at_start, _managed_at_start, _cron_timeout,
+                _cron_drain_cfg, timeout,
             )
         _drain_started_at = time.monotonic()
         ctx.active_agents, ctx.timed_out = await self._drain_active_agents(timeout, _cron_timeout)
         ctx.drain_elapsed = time.monotonic() - _drain_started_at
         logger.info(
             "Shutdown phase: drain done at +%.2fs (drain took %.2fs, timed_out=%s, active_at_start=%d, "
-            "active_now=%d, cron_at_start=%d, cron_now=%d, api_at_start=%d, api_now=%d, "
-            "deferred_at_start=%d, deferred_now=%d, deleg_at_start=%d, deleg_now=%d)", ctx.elapsed(),
-            ctx.drain_elapsed, ctx.timed_out, len(ctx.active_agents), self._running_agent_count(),
+            "active_now=%d, managed_at_start=%d, managed_now=%d, cron_at_start=%d, cron_now=%d, "
+            "api_at_start=%d, api_now=%d, deferred_at_start=%d, deferred_now=%d, deleg_at_start=%d, deleg_now=%d)",
+            ctx.elapsed(), ctx.drain_elapsed, ctx.timed_out, len(ctx.active_agents),
+            self._running_agent_count(), _managed_at_start, managed_turn_count(self),
             _cron_at_start, self._active_cron_job_count(), _api_at_start, self._active_api_run_count(),
             _deferred_at_start, ctx.deferred_count(), _deleg_at_start, _active_async_delegation_count(),
         )
@@ -1813,9 +1819,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         from gateway.run import GatewayRunner
         logger.warning(
             "Gateway drain timed out after %.1fs with %d active agent(s), "
-            "%d in-flight cron job(s), %d api_server run(s), and %d deferred agent worker(s); "
-            "interrupting remaining work.", ctx.drain_elapsed, self._running_agent_count(),
-            self._active_cron_job_count(), self._active_api_run_count(), ctx.deferred_count(),
+            "%d in-flight cron job(s), %d api_server run(s), %d deferred agent worker(s), and "
+            "%d managed-worker turn(s); interrupting remaining work.",
+            ctx.drain_elapsed, self._running_agent_count(), self._active_cron_job_count(),
+            self._active_api_run_count(), ctx.deferred_count(), managed_turn_count(self),
         )
         # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
         # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
