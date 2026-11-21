@@ -1184,14 +1184,22 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
             home = proc.environ().get("HERMES_HOME")
         except (psutil.Error, OSError):
             continue
-        if not home:
+        if not home or not os.path.isabs(home):
             continue
-        try:
-            path = Path(home).resolve()
-        except (OSError, ValueError):
-            continue
-        if any(path == root or path.is_relative_to(root) for root in resolved):
-            found.append(proc.pid)
+        # Lexical containment on the raw string. resolve() would read foreign
+        # filesystem state, and on a host running other live Hermes profiles
+        # (their HERMES_HOME names the REAL home) the in-process home_io_guard
+        # refuses exactly that read — the scan tripped "TEST BUG" and aborted
+        # the test that called it. A straggler from THIS session spells
+        # HERMES_HOME exactly as a fixture set it, so normpath + prefix
+        # containment on the string is precise; a foreign alias spelling that
+        # only resolves into a session root is not a process this run created.
+        norm = os.path.normpath(home)
+        for root in resolved:
+            root_str = str(root)
+            if norm == root_str or norm.startswith(root_str.rstrip(os.sep) + os.sep):
+                found.append(proc.pid)
+                break
     return found
 
 

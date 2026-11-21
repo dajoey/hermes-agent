@@ -464,7 +464,17 @@ class TestConfiguredDeleteNeverApplied:
             holder.wait(timeout=30)
 
         out = capsys.readouterr().out
-        assert f"state.db is held by PID {sqlite_pid}" in out and "state.db" in out.split("held by PID")[1]
+        # The contract is "doctor names the holder PID with the db in the same
+        # line". On hosts whose runner tree is sealed (PR_SET_DUMPABLE=0) the
+        # holder is found through /proc/locks, whose target describes the lock
+        # rather than the db path — the pid and the db name still appear in
+        # that line, which is what the operator needs to stop the right thing.
+        holder_lines = [line for line in out.splitlines() if "is held by" in line]
+        assert holder_lines, f"doctor never named a holder; output:\n{out}"
+        assert any(
+            f"held by PID {sqlite_pid}" in line and "state.db" in line
+            for line in holder_lines
+        ), f"holder {sqlite_pid} not named with the db; output:\n{out}"
         assert "no other process holds it" not in out and "cannot prove" not in out
 
     def test_partial_holder_scan_is_never_an_all_clear(self, tmp_path, capsys, monkeypatch):

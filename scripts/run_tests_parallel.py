@@ -50,6 +50,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -478,36 +479,6 @@ def _kill_tree(proc: subprocess.Popen, pgid: int | None = None) -> None:
         pass
 
 
-def _kill_detached_leftovers(temproot: str) -> None:
-    """SIGKILL every process whose environment still points into this attempt's temp root.
-
-    ``_kill_tree`` reaches the attempt's process group only. A detached child
-    (``start_new_session=True``: an auto-started ``gateway run``, a ``setsid``
-    server) leaves that group, is reparented to init when its parent exits, and
-    used to run forever: 215 orphan gateways (~52 GB RSS) piled up on one host.
-    Every descendant carries the attempt's unique temproot in its environment
-    (``PYTEST_DEBUG_TEMPROOT``/``TMPDIR``, or a ``HOME``/``HERMES_HOME`` a fixture
-    made under it), so it names exactly this attempt's processes and nothing else.
-    Linux-only (``/proc``); elsewhere the process-group kill is all there is.
-    """
-    if not os.path.isdir("/proc"):
-        return
-    import signal as _signal
-
-    root = os.fsencode(temproot)
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) == os.getpid():
-            continue
-        try:
-            with open(f"/proc/{entry}/environ", "rb") as fh:
-                values = [item.partition(b"=")[2] for item in fh.read().split(b"\0")]
-            if not any(v == root or v.startswith(root + b"/") for v in values):
-                continue
-            os.kill(int(entry), _signal.SIGKILL)  # windows-footgun: ok — /proc exists only on Linux
-        except OSError:
-            continue
-
-
 def _effective_file_timeout(
     file: Path,
     repo_root: Path,
@@ -630,6 +601,145 @@ def _run_one_file(
 _FLAKY_RESULTS: list[tuple[Path, str]] = []
 _flaky_lock = threading.Lock()
 
+# The attempt sweep kills by ancestry on sealed hosts (see
+# _kill_detached_leftovers): a process whose stat parent chain reaches this
+# runner, unless a LIVE pytest sits on that chain. The registry says which
+# pids are live; the lock makes "registered" atomic with "spawned", so a
+# sibling pytest can neither be born mid-sweep (the sweep holds the lock;
+# start_pytest needs it) nor miss its registration. Counts, not a set: every
+# attempt gets its own handle today (the fork-server worker), but a future
+# shared long-lived handle (one pid returned to many attempts) must not be
+# unregistered by the first attempt to finish while the rest still run.
+_spawn_lock = threading.Lock()
+_inflight_pytest: dict[int, int] = {}
+
+
+def _become_child_subreaper() -> None:
+    """Reparent orphaned descendants to this runner instead of to init.
+
+    Without it a detached grandchild whose parent died re-parents to init and
+    becomes invisible to the sweep's ancestry leg; with it the stray lands on
+    the runner, whose pid the chain can reach. prctl(36) is
+    PR_SET_CHILD_SUBREAPER. Best effort: failure (gVisor, hardened seccomp)
+    only leaves the environment leg, which covers unsealed hosts.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _descendant_of(entry: int, stop: int, protected: set[int]) -> bool:
+    """True when *entry*'s stat parent chain marks it this attempt's stray.
+
+    /proc/<pid>/stat stays world-readable on sealed processes (the worker
+    seal, agent/managed_worker.py, hides environ/fd/cwd but not stat), so the
+    chain works where the environment leg cannot. A stray reaches the runner
+    — their subreaper once its parent died — with no LIVE pytest on the road:
+    anything that reaches the runner *through* a live attempt's pytest (a
+    fork-server connector serving other files, that attempt's own children)
+    is alive and must be spared, so *protected* is checked at every hop.
+    """
+    seen = {entry, stop}
+    pid = entry
+    while True:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return False
+        # ppid is field 4; comm (field 2) may contain spaces and parens, so
+        # parse everything after the last ')'.
+        fields = raw[raw.rindex(b")") + 1:].split()
+        if len(fields) < 2:
+            return False
+        try:
+            ppid = int(fields[1])
+        except ValueError:
+            return False
+        if ppid == stop:
+            return True
+        if ppid in protected:
+            return False
+        if ppid in seen:
+            return False
+        seen.add(ppid)
+        pid = ppid
+
+
+def _kill_detached_leftovers(temproot: str, *, protected: set[int]) -> None:
+    """SIGKILL every process that still belongs to this attempt.
+
+    ``_kill_tree`` reaches the attempt's process group only. A detached child
+    (``start_new_session=True``: an auto-started ``gateway run``, a ``setsid``
+    server) leaves that group, is reparented when its parent exits, and used
+    to run forever: 215 orphan gateways (~52 GB RSS) piled up on one host.
+
+    Two identification legs, because hosts harden differently:
+
+    Environment leg — exact on hosts without the worker seal. Every
+    descendant carries the attempt's unique temproot in its environment
+    (``PYTEST_DEBUG_TEMPROOT``/``TMPDIR``, or a ``HOME``/``HERMES_HOME`` a
+    fixture made under it), so it names exactly this attempt's processes.
+
+    Ancestry leg — for sealed processes (``PR_SET_DUMPABLE=0``; the worker
+    tree seals itself and every child via LD_PRELOAD, agent/managed_worker.py),
+    whose ``/proc/<pid>/environ`` is unreadable: their world-readable stat
+    parent chain must reach this runner (see _descendant_of) with no live
+    pytest on the road. This runner is a child subreaper (see main), so a
+    detached grandchild whose parent died lands on the runner and the chain
+    still reaches it. *protected* carries every live attempt's pytest so the
+    fork-server connector serving other files and that attempt's own children
+    are never hit, and the caller holds _spawn_lock so no sibling pytest can
+    spawn mid-sweep.
+
+    Linux-only (``/proc``); elsewhere the process-group kill is all there is.
+    """
+    if not os.path.isdir("/proc"):
+        return
+
+    stop = os.getpid()
+    root = os.fsencode(temproot)
+    try:
+        runner_sid = os.getsid(0)
+    except OSError:
+        runner_sid = -1
+    for entry_name in os.listdir("/proc"):
+        if not entry_name.isdigit():
+            continue
+        entry = int(entry_name)
+        if entry == stop or entry in protected:
+            continue
+        ours = False
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as fh:
+                values = [item.partition(b"=")[2] for item in fh.read().split(b"\0")]
+            ours = any(v == root or v.startswith(root + b"/") for v in values)
+        except OSError:
+            # Sealed process: the environment leg cannot read it. The blessed
+            # runner-side helpers (the fork server, the multiprocessing
+            # resource tracker) were forked without setsid and share the
+            # runner's session; a stray never does (its worker setsid'd, or
+            # the stray set its own session up). Same session = ours by
+            # design, never a stray; a different session with a chain to the
+            # runner through no live pytest is this attempt's orphan.
+            try:
+                entry_sid = os.getsid(entry)
+            except OSError:
+                continue
+            if entry_sid != runner_sid and _descendant_of(entry, stop, protected):
+                ours = True
+        if not ours:
+            continue
+        try:
+            os.kill(entry, signal.SIGKILL)
+        except OSError:
+            continue
+
 
 def _run_one_file_once(
     file: Path,
@@ -663,7 +773,9 @@ def _run_one_file_once(
     env["TMPDIR"] = temproot
 
     subproc_start = time.monotonic()
-    proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+    with _spawn_lock:
+        proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+        _inflight_pytest[proc.pid] = _inflight_pytest.get(proc.pid, 0) + 1
 
     try:
         output, _ = proc.communicate(timeout=file_timeout)
@@ -691,7 +803,19 @@ def _run_one_file_once(
 
         output +=  "\n"
     finally:
-        _kill_detached_leftovers(temproot)
+        # The sweep and the sibling spawn hold the same lock: no pytest can
+        # be born unregistered mid-sweep, and a just-died pytest stays in the
+        # protected set until the sweep is done (its zombie could otherwise
+        # look like a reparented stray with the same runner-side ppid).
+        with _spawn_lock:
+            try:
+                _kill_detached_leftovers(temproot, protected=set(_inflight_pytest))
+            finally:
+                count = _inflight_pytest.get(proc.pid, 0) - 1
+                if count > 0:
+                    _inflight_pytest[proc.pid] = count
+                else:
+                    _inflight_pytest.pop(proc.pid, None)
         # Delete the temp root for this attempt. Nothing reads it after the
         # subprocess exits. More than 3000 of them fill the disk of the
         # runner over one suite. Permission fixtures leave read-only dirs
@@ -1250,6 +1374,7 @@ def _summary_notes(
 
 def main() -> int:
     _make_stdio_glyph_safe()
+    _become_child_subreaper()
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,

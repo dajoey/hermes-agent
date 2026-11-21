@@ -422,6 +422,72 @@ def _windows_restart_manager_holders(db_path: Path) -> list[tuple[int, str]]:
         end(session)
 
 
+# Captured at import: the /proc/locks self-exclusion must survive tests that
+# monkeypatch hermes_state_holders.os.getpid for their fake proc trees — the
+# real calling process's own fixture locks must never be reported as foreign
+# holders. The runtime os.getpid() check stays in the helper alongside it for
+# fork-correctness (a forked child must still exclude itself at call time).
+_SELF_PID = os.getpid()
+
+
+def _holders_from_proc_locks(watched_ids: set[tuple[int, int]]) -> list[tuple[int, str]]:
+    """Holders visible through /proc/locks: owners of a byte-range lock on a watched inode.
+
+    Sealed processes (PR_SET_DUMPABLE=0 — the worker seal in agent/managed_worker.py
+    seals itself and every descendant via LD_PRELOAD) own /proc/<pid>/fd to root, so
+    the open-fd walk cannot see their descriptors at all. Byte-range locks are
+    kernel-global and /proc/locks is world-readable, with the owning pid on every
+    line. SQLite takes fcntl POSIX locks for every open connection (RESERVED/
+    EXCLUSIVE from BEGIN IMMEDIATE, SHARED while a read statement runs), and
+    flock-style holders show up as FLOCK lines — both count as holders. Only locks
+    whose inode is one of the watched db-family files match, so nothing else on the
+    host can produce a hit.
+
+    Known blind spot: a sealed process holding the db OPEN with no active statement
+    holds no lock (DELETE-mode releases SHARED between statements), so it stays
+    invisible to this leg; the open-fd walk covers it on unsealed hosts and the argv
+    leg covers Hermes-shaped sealed ones.
+    """
+    holders: list[tuple[int, str]] = []
+    try:
+        with open("/proc/locks", "r", encoding="ascii", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return holders
+    for line in lines:
+        parts = line.split()
+        # "1: POSIX  ADVISORY  WRITE 1685942 103:02:19287195 1073741825 1073741825"
+        # fields: 0 "1:", 1 kind, 2 advisory, 3 mode, 4 owner pid, 5 dev(maj:min in
+        # hex):ino(decimal), then the byte range.
+        if len(parts) < 6 or parts[1] not in ("POSIX", "FLOCK"):
+            continue
+        try:
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        dev_ino = parts[5].split(":")
+        if len(dev_ino) != 3:
+            continue
+        try:
+            major = int(dev_ino[0], 16)
+            minor = int(dev_ino[1], 16)
+            inode = int(dev_ino[2])
+        except ValueError:
+            continue
+        # Re-encode major/minor the way the kernel's new_encode_dev builds dev_t,
+        # the encoding os.stat's st_dev uses (verified: st_dev 0x10302 for
+        # /proc/locks "103:02").
+        dev = (
+            (major & 0xFFF) << 8
+            | (minor & 0xFF)
+            | ((major & ~0xFFF) << 32)
+            | ((minor & ~0xFF) << 12)
+        )
+        if (dev, inode) in watched_ids and pid != os.getpid() and pid != _SELF_PID:
+            holders.append((pid, f"/proc/locks byte-range lock: {line.strip()}"))
+    return holders
+
+
 def foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
     """Return foreign holders of the DB or one of its WAL sidecars.
 
@@ -540,6 +606,14 @@ def foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
                 exc,
             )
             holders.append((-1, f"open-file scan failed: {exc}"))
+        # The open-fd walk is blind on sealed hosts: a sealed process (the worker
+        # seal, PR_SET_DUMPABLE=0) owns /proc/<pid>/fd to root, so even a same-uid
+        # reader gets EACCES listing it. Byte-range locks stay kernel-global and
+        # world-readable, so /proc/locks still names every actively-locking
+        # holder. A -1 sentinel means "scan failed, defer" and is never deduped.
+        for pid, description in _holders_from_proc_locks(watched_ids):
+            if all(pid != holder for holder, _ in holders):
+                holders.append((pid, description))
         return holders
 
     if psutil is None:

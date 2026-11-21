@@ -3,6 +3,7 @@ state.db, even where SQLite's own lock probe is blind (``journal_mode=DELETE`` r
 
 from __future__ import annotations
 
+import os
 import select
 import subprocess
 import sys
@@ -15,6 +16,27 @@ from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._state.repair import repair_state_db_schema
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import create_session
+
+
+def _unsealed_env() -> dict[str, str]:
+    """Env minus the worker seal shim (agent/managed_worker.py LD_PRELOADs it into every
+    worker descendant; each sealed child becomes PR_SET_DUMPABLE=0 ~50 ms after exec,
+    which owns /proc/<pid>/fd to root). The DELETE-mode holder below keeps the db OPEN
+    but holds no lock (SHARED releases when the SELECT finishes), so the holder scan's
+    only channel to it is the open-fd walk — a sealed holder would be invisible and the
+    scan would wrongly let repair proceed. The contract under test is the scan finding
+    a plain foreign process, not the seal hiding it; sealed hosts lose nothing: the
+    /proc/locks leg names actively-locking holders and the argv leg flags Hermes-shaped
+    sealed ones.
+    """
+    env = dict(os.environ)
+    preload = [p for p in env.get("LD_PRELOAD", "").split(":") if p and Path(p).name != "seal.so"]
+    if preload:
+        env["LD_PRELOAD"] = ":".join(preload)
+    else:
+        env.pop("LD_PRELOAD", None)
+    return env
+
 
 _HOLDER = """
 import sqlite3, sys
@@ -45,7 +67,8 @@ def test_repair_refuses_delete_mode_db_held_open_by_another_process(delete_mode_
     nothing; the holder scan must still refuse: REINDEX/VACUUM from a second process is the #103339 class."""
     db = delete_mode_db
     holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(db)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env=_unsealed_env())
     try:
         assert select.select([holder.stdout], [], [], 10)[0] and holder.stdout.readline().strip() == "ready"
         with open(db, "r+b") as fh:  # schema page garbage under the holder: the shape repair is invoked on
