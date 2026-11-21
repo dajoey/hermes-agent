@@ -969,3 +969,70 @@ def test_anthropic_fast_response_without_a_fast_rate_is_unknown():
     result = estimate_usage_cost("claude-sonnet-4-6", _anthropic_usage("fast"), provider="anthropic")
     assert result.amount_usd is None
     assert result.status == "unknown"
+
+
+# --- Z.ai coding plan / pay-as-you-go balance + Venice (fleet label pricing) ---
+
+_ZAI_PLAN_URL = "https://api.z.ai/api/coding/paas/v4"
+_ZAI_BALANCE_URL = "https://api.z.ai/api/paas/v4"
+_VENICE_URL = "https://api.venice.ai/api/v1"
+
+
+def test_zai_plan_label_is_subscription_included_not_unknown():
+    # The `zai` label is the flat-rate GLM Coding Plan endpoint; the label is the
+    # billing discriminator (the metered endpoint uses the separate zai-balance label).
+    route = resolve_billing_route("glm-5.3-flash", provider="zai", base_url=_ZAI_PLAN_URL)
+    assert route.billing_mode == "subscription_included"
+    result = estimate_usage_cost(
+        "glm-5.3-flash",
+        CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000),
+        provider="zai", base_url=_ZAI_PLAN_URL,
+    )
+    assert (result.amount_usd, result.status) == (Decimal(0), "included")
+
+
+def test_zai_balance_paygo_prices_from_snapshot():
+    result = estimate_usage_cost(
+        "glm-5.3-flash",
+        CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000),
+        provider="zai-balance", base_url=_ZAI_BALANCE_URL,
+    )
+    assert result.status == "estimated"
+    # 0.15 input + 0.50 output + 0.03 cache read, per million.
+    assert result.amount_usd == Decimal("0.68")
+
+
+def test_venice_cache_heavy_usage_prices_with_observed_cache_rate():
+    # Real fleet burn shape: the 12-day deepseek-v4-1-flash SKU totals (35.3M in /
+    # 13.9M out / 1007.4M cache-read Mtok) that Venice actually charged $34.83 for.
+    result = estimate_usage_cost(
+        "deepseek-v4-1-flash",
+        CanonicalUsage(input_tokens=35_300_000, output_tokens=13_900_000, cache_read_tokens=1_007_400_000),
+        provider="venice", base_url=_VENICE_URL,
+    )
+    assert result.status == "estimated"
+    expected = (
+        Decimal("0.30") * 35_300 + Decimal("1.20") * 13_900 + Decimal("0.0075") * 1_007_400
+    ) / Decimal(1_000)
+    assert result.amount_usd == expected
+
+
+def test_venice_snapshot_covers_every_fleet_model():
+    # Every venice model id the hermes ledgers carry must resolve to a snapshot entry,
+    # each with a cache-read rate (a rateless class poisons the whole row to unknown).
+    fleet_models = (
+        "claude-sonnet-5", "deepseek-v4-1-flash", "deepseek-v4-flash-0731", "deepseek-v4-flash-0731-fast",
+        "deepseek-v4-pro-0813", "gemini-3-7-flash", "google-gemma-4-31b-it", "grok-4-6", "kimi-k2-7-code",
+        "qwen-3-7-plus", "qwen-3-8-27b", "qwen-3-8-max", "qwen3-235b-a22b-instruct-2507",
+        "qwen3-235b-a22b-thinking-2507", "qwen3-5-9b", "qwen3-vl-235b-a22b", "z-ai-glm-5-3",
+        "z-ai-glm-5-3-flash", "zai-org-glm-5", "zai-org-glm-5-2",
+    )
+    for model in fleet_models:
+        entry = get_pricing_entry(model, provider="venice", base_url=_VENICE_URL)
+        assert entry is not None, model
+        assert entry.cache_read_cost_per_million is not None, model
+        assert estimate_usage_cost(
+            model,
+            CanonicalUsage(input_tokens=1_000, output_tokens=1_000, cache_read_tokens=1_000),
+            provider="venice", base_url=_VENICE_URL,
+        ).status == "estimated", model

@@ -282,6 +282,40 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
         "kimi-k2p7-code-fast": ("1.90", "8.00", "0.38"), "glm-5p2-fast": ("2.10", "6.60", "0.21"),
         "glm-5p1-fast": ("2.80", "8.80", "0.52"),
     }),
+    # Z.AI pay-as-you-go balance endpoint (label `zai-balance`). Rates from the
+    # Z.AI pricing page (2026-11-16), mirroring ai-meter's prices.json rows.
+    ("zai-balance", "https://docs.z.ai/guides/overview/pricing", "z.ai-pricing-2026-11-16", {
+        "glm-5.3-flash": ("0.15", "0.50", "0.03"),
+        "glm-5.3": ("1.40", "4.40", "0.26"),
+    }),
+    # Venice.ai inference marketplace, per-model rates OBSERVED on this account's own
+    # charges (ai-meter ledger + /billing/usage-history pricePerUnitUsd; snapshot
+    # 2026-11-21). Models with no cache SKU in the billing history bill cached tokens
+    # at the plain input rate, so their cache-read rate mirrors the input rate; cache
+    # write is rated only where an observed rate exists (otherwise unrated classes
+    # would poison the row to unknown once Venice starts reporting cached tokens).
+    ("venice", "https://api.venice.ai/api/v1/billing/usage-history", "venice-observed-2026-11-21", {
+        "claude-sonnet-5": ("3.00", "15.00", "3.00", "3.00"),
+        "deepseek-v4-1-flash": ("0.30", "1.20", "0.0075"),
+        "deepseek-v4-flash-0731": ("0.175", "0.35", "0.175"),
+        "deepseek-v4-flash-0731-fast": ("0.35", "0.70", "0.35"),
+        "deepseek-v4-pro-0813": ("1.65", "4.95", "0.165"),
+        "gemini-3-7-flash": ("0.9375", "4.6875", "0.9375"),
+        "google-gemma-4-31b-it": ("0.12", "0.36", "0.09"),
+        "grok-4-6": ("2.27", "6.80", "2.27"),
+        "kimi-k2-7-code": ("0.75", "3.50", "0.75"),
+        "qwen-3-7-plus": ("0.50", "2.00", "0.50", "0.625"),
+        "qwen-3-8-27b": ("0.45", "3.20", "0.45"),
+        "qwen-3-8-max": ("2.50", "7.50", "2.50", "3.125"),
+        "qwen3-235b-a22b-instruct-2507": ("0.15", "0.75", "0.15"),
+        "qwen3-235b-a22b-thinking-2507": ("0.45", "3.50", "0.45"),
+        "qwen3-5-9b": ("0.10", "0.15", "0.10"),
+        "qwen3-vl-235b-a22b": ("0.21", "1.90", "0.21"),
+        "z-ai-glm-5-3": ("1.75", "5.50", "1.75"),
+        "z-ai-glm-5-3-flash": ("0.15", "0.50", "0.03"),
+        "zai-org-glm-5": ("1.00", "3.20", "1.00"),
+        "zai-org-glm-5-2": ("1.40", "4.40", "1.40"),
+    }),
 )
 
 _OFFICIAL_DOCS_PRICING: dict[tuple[str, str], PricingEntry] = {}
@@ -472,6 +506,12 @@ def resolve_billing_route(
         return BillingRoute(provider="openrouter", model=model, base_url=url, billing_mode="official_models_api")
     if provider_name == "nous" or host("inference-api.nousresearch.com"):
         return BillingRoute(provider="nous", model=model, base_url=base_url or _NOUS_DEFAULT_BASE_URL, billing_mode="official_models_api")
+    if provider_name == "zai":
+        # Z.AI GLM Coding Plan. The fleet's `zai` label is the flat-rate coding-plan
+        # endpoint (api.z.ai/api/coding/paas/v4); metered pay-as-you-go balance traffic
+        # runs on the separate `zai-balance` label, so the label is the billing
+        # discriminator — both endpoints share the api.z.ai host.
+        return BillingRoute(provider="zai", model=model, base_url=url, billing_mode="subscription_included")
     snapshot_provider = _SNAPSHOT_PROVIDER_ALIASES.get(provider_name)
     if snapshot_provider is None:
         if (
