@@ -655,6 +655,11 @@ def capture_retired_wal_generation(
     staging = final.with_name(final.name + ".partial")
     try:
         staging.mkdir(parents=True, exist_ok=False)
+        # The artifact holds a full database image plus the retired WAL — the database's own
+        # contents. mkdir at the default umask left capture dirs 0755 (found 0644 under the
+        # world-traversable pytest tmp root — RED class); 0700 keeps it owner-only even
+        # where the surrounding tree's mode is not trusted.
+        os.chmod(staging, 0o700)
         manifest: dict[str, Any] = {
             "version": RETIRED_GENERATION_MANIFEST_VERSION,
             "database": str(db_path),

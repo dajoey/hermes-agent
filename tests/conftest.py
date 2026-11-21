@@ -1148,6 +1148,12 @@ def _pytest_disk_temp_root(native: Path) -> Path:
     else:
         root = native.parent / "hermes-pytest"
     root.mkdir(parents=True, exist_ok=True)
+    # The root lives in a world-traversable sticky dir (1777); mkdir at the default umask
+    # leaves it 0755 and every fixture file under every basetemp inherits that, readable by
+    # any local user (secret-named files under a world-traversable root — RED class). The
+    # root is this suite's own scratch, ours alone: 0700 keeps it private whatever umask
+    # the inheriting runner had, fresh or tightening an older run's 0755.
+    os.chmod(root, 0o700)
     prune_idle_entries(root, 24, frozenset())
     return root
 

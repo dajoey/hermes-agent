@@ -107,6 +107,10 @@ def _runner_scratch_root() -> str:
     else:
         root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
     os.makedirs(root, exist_ok=True)
+    # Same RED class as tests/conftest.py::_pytest_disk_temp_root: a 1777 root plus the
+    # default umask leaves the r-* run roots and every fixture file world-readable when a
+    # run is killed mid-flight. The root is keyed by uid, so it is ours to tighten.
+    os.chmod(root, 0o700)
     return root
 
 

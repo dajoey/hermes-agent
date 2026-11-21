@@ -308,3 +308,26 @@ def test_retired_rows_recoverable_after_process_exit(tmp_path):
 @pytest.mark.platforms("macos")
 def test_retired_rows_recoverable_after_process_exit_with_renamed_sidecars(tmp_path):
     _assert_retired_rows_recoverable_after_exit(tmp_path, rename=True)
+
+
+@not_windows
+def test_capture_artifact_dir_is_private_to_the_owner(tmp_path, force_wal):
+    # The artifact holds a full database image plus the retired WAL — the database's own
+    # contents. It was found 0644 under a world-traversable pytest tmp root (RED class),
+    # so the capture dir must be 0700 wherever the surrounding tree's mode is not trusted.
+    import stat
+
+    path = tmp_path / "state.db"
+    db = make_db(path, "gw-0", "seed")
+    try:
+        require_wal(db)
+        _wal_only_sentinel(db, "gw-0")
+        lose_sidecars(path, rename=False)
+        with pytest.raises(DeletedWalGenerationError):
+            db.append_message("gw-0", role="user", content="after the loss")
+        artifact = db._retired_generation_capture
+        assert artifact is not None and artifact.is_dir()
+        assert stat.S_IMODE(artifact.stat().st_mode) == 0o700
+        assert _manifest(artifact)["trigger"] == "halt"
+    finally:
+        db.close()

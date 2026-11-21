@@ -1035,3 +1035,27 @@ def test_files_start_slowest_cached_first_and_keep_order_without_a_cache() -> No
     # Uncached a gets the 2.0s default estimate, between d and b.
     assert rtp._longest_first(files, cache, root) == [c, d, a, b]
     assert rtp._longest_first(files, {}, root) == files
+
+
+def test_runner_scratch_root_is_private_to_the_operator(tmp_path, monkeypatch):
+    # Same RED class as the conftest relocation root: the scratch root sits in /var/tmp
+    # (1777) and the per-run r-* roots plus every fixture inside inherit the default umask,
+    # so a killed run leaves the whole tree world-readable. The root must be 0700.
+    import stat
+
+    import importlib
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts_dir))
+    runner = importlib.import_module("run_tests_parallel")
+
+    # Exercise the non-/var/tmp arm so the probe never mints roots in the real shared dir.
+    monkeypatch.setattr(runner.tempfile, "gettempdir", lambda: str(tmp_path))
+    real_isdir = os.path.isdir
+    monkeypatch.setattr(runner.os.path, "isdir",
+                        lambda path: False if str(path) == "/var/tmp" else real_isdir(path))
+    monkeypatch.setattr(runner.os, "getuid", lambda: 1000)
+
+    root = Path(runner._runner_scratch_root())
+    assert root.is_dir() and root.parent == tmp_path
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700

@@ -99,3 +99,21 @@ def test_relocation_root_sweeps_basetemps_of_killed_runs_and_keeps_live_ones(tmp
         os.utime(p, (ancient, ancient))
     assert suite_conftest._pytest_disk_temp_root(native) == root
     assert not dead.exists() and live.exists()
+
+
+def test_relocation_root_is_private_to_the_operator(tmp_path, monkeypatch):
+    # The root sits in a world-traversable sticky dir (/var/tmp, 1777); mkdir at the default
+    # umask left it 0755, so every fixture file under every basetemp was readable by any
+    # local user (secret-named files under a world-traversable root — RED class). The root
+    # must be 0700: fresh, and tightened when an older run left it world-traversable.
+    import os
+    import stat
+
+    native = tmp_path / "native-home"
+    native.mkdir()
+    root = suite_conftest._pytest_disk_temp_root(native)
+    assert root == native.parent / "hermes-pytest"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    os.chmod(root, 0o755)  # as a run at the default umask leaves it
+    assert suite_conftest._pytest_disk_temp_root(native) == root
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
