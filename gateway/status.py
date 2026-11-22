@@ -257,7 +257,7 @@ def _running_under_test_isolation() -> bool:
     process ancestry, neither of which is environment state.
     """
     try:
-        from hermes_state_guard import _in_test_context
+        from persistence.sqlite._state.guard import _in_test_context
         return _in_test_context()
     except Exception:
         return bool(os.environ.get("HERMES_TEST_ISOLATION", "").strip())
@@ -288,7 +288,7 @@ def _refuse_identity_write_outside_sandbox(path: Path) -> None:
         return
     try:
         resolved = Path(path).expanduser().resolve()
-        from hermes_state_guard import _real_platform_state_roots
+        from persistence.sqlite._state.guard import _real_platform_state_roots
         roots = _real_platform_state_roots()
     except Exception:
         return

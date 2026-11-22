@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_guard
+import persistence.sqlite._state.guard as hermes_state_guard
 from tests.conftest import _hermes_home_points_at_production
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -122,7 +122,7 @@ class TestConftestSandboxEngagesUnderLaneProfile:
 
     def test_deep_path_inside_production_root_is_detected(self, tmp_path, monkeypatch):
         """Containment, not equality: the profile-home shape must match too."""
-        root, profile_home = _make_fake_hermes_root(tmp_path)
+        _root, profile_home = _make_fake_hermes_root(tmp_path)
         monkeypatch.setenv("HOME", str(profile_home))
         monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
 
@@ -270,7 +270,7 @@ class TestGatewayIdentityWriteGuard:
             f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
             "try:\n"
             "    from gateway.status import _write_json_file\n"
-            "    import hermes_state_guard as g\n"
+            "    import persistence.sqlite._state.guard as g\n"
             "    ctx = g._in_test_context()\n"
             f"    _write_json_file({str(target)!r}, {{'pid': 11}})\n"
             f"    open({str(verdict)!r}, 'w').write('WROTE ctx=%s' % ctx)\n"
@@ -287,7 +287,7 @@ class TestGatewayIdentityWriteGuard:
 
         subprocess.run(
             [sys.executable, "-c", child],
-            capture_output=True, text=True, env=env, timeout=120,
+            capture_output=True, text=True, env=env, timeout=120, check=False,
         )
 
         deadline = time.time() + 30
@@ -461,12 +461,12 @@ class TestLaneProfilePytestDoesNotTouchProduction:
 
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", str(test_file), "-q", "-p", "no:randomly",
-             "-p", "no:cacheprovider"],
+             "-p", "no:cacheprovider", "--timeout=300"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             env=env,
-            timeout=600,
+            timeout=600, check=False,
         )
 
         after = state_file.stat()

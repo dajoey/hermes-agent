@@ -269,7 +269,7 @@ def test_home_marker_discovery_probe_is_exempt_but_other_access_is_not(protected
     """SessionDB isolation discovery (hermes_state_guard._looks_like_hermes_root) stats
     <candidate home>/config.yaml; on a host with a real home that must not trip the guard,
     while a direct stat or read of the same file, or any other file, still must."""
-    import hermes_state_guard
+    import persistence.sqlite._state.guard as hermes_state_guard
 
     marker = protected_home / "config.yaml"
     # No marker exists in the disposable root (the guard forbids creating one): the probe

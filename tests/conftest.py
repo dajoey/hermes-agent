@@ -668,7 +668,7 @@ def _capture_real_kanban_root() -> Path:
     # multi-source root resolution rather than ``Path.home()``, which a
     # profile/lane worker rebinds to ``{HERMES_HOME}/home`` (that made this
     # deny-list point at a phantom path and protect nothing).
-    from hermes_state_guard import _real_platform_state_root
+    from persistence.sqlite._state.guard import _real_platform_state_root
     fallback = _real_platform_state_root()
     return fallback if fallback is not None else (Path.home() / ".hermes").resolve()
 
