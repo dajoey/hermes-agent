@@ -10,7 +10,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fastapi import HTTPException, Request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterator, Optional
 
 logger = logging.getLogger(__name__)
@@ -366,6 +366,29 @@ def _path_is_under(root: Path, target: Path) -> bool:
     return target == root or root in target.parents
 
 
+def is_agent_scratchpad_path(path: "Path | PurePosixPath | str") -> bool:
+    """True under an agent scratchpad tree ``/tmp/claude-*`` (Claude Code's per-uid
+    TMPDIR and its ``-cwd`` markers: ``/tmp/claude-1000/<session>/scratchpad``).
+
+    Those trees are agent working memory — board dumps with live secret values have
+    landed in them — so the dashboard serves them to no session and lets no session
+    write into them, whatever the file names look like: the credential denylist
+    passes ``all.json``. Matched lexically (call sites also check the resolved path,
+    so a symlink into a tree is refused too), case-blind, with no existence scan: a
+    fresh tree is fenced the moment it is named. POSIX-shaped; a Windows host has no
+    ``/tmp``. ``claude-<anything>`` is denied on purpose — deny beats convenience
+    here (an operator's ``/tmp/claude-photos`` is browsable by its real path through
+    any other file tool).
+    """
+    parts = PurePosixPath(str(path)).parts
+    return (
+        len(parts) >= 3
+        and parts[0] == "/"
+        and parts[1] == "tmp"
+        and parts[2].lower().startswith("claude-")
+    )
+
+
 def _path_text(raw_path: str | None) -> str:
     text = str(raw_path or "").strip()
     if "\x00" in text:
@@ -468,6 +491,13 @@ def _resolve_managed_path(
         resolved = parent / candidate.name
     else:
         resolved = _canonical_path(candidate, require_exists=not for_write)
+
+    # Agent scratchpad trees (/tmp/claude-*) are refused before anything else —
+    # ahead of the root check, which on an unlocked home install would otherwise
+    # allow them — and for every managed route at once: list, read, download,
+    # stream, upload, mkdir, delete, ticket.
+    if is_agent_scratchpad_path(resolved):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
 
     if root is not None and not _path_is_under(root, resolved):
         raise HTTPException(status_code=403, detail="Path outside managed files root")

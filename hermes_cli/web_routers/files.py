@@ -47,7 +47,7 @@ from hermes_cli.web_server_surface import route_on
 from hermes_cli.web_server_files import (
     SANDBOX_NOT_FOUND, _agent_fs_path, _agent_path_scope, _file_url_path, _fs_path, _hosted_fs_read_guard,
     _is_unmapped_container_path, _managed_file_entry, _managed_response_meta, _resolve_managed_path,
-    _session_workspace,
+    _session_workspace, is_agent_scratchpad_path,
 )
 from hermes_cli.web_models import (
     ChatImageUpload, FileTicketRequest, FsWriteText, ManagedDirectoryCreate, ManagedFileDelete,
@@ -135,9 +135,12 @@ def _is_sensitive_filename(name: str) -> bool:
 
 def _is_sensitive_path(path: Path) -> bool:
     """True when the basename is sensitive OR any path component (case-
-    insensitive) is a credential directory. Guards reads (list/read/download,
+    insensitive) is a credential directory OR the path sits under a
+    ``/tmp/claude-*`` agent scratchpad tree. Guards reads (list/read/download,
     #57505) and, via :func:`_refuse_sensitive_write`, writes (#85387).
     """
+    if is_agent_scratchpad_path(path):
+        return True
     if _is_sensitive_filename(path.name):
         return True
     parts = tuple(part.lower() for part in path.parts)
@@ -176,6 +179,8 @@ def _is_local_sensitive_path(
         real = real if real is not None else os.path.realpath(path)
     except (OSError, ValueError):
         return True  # fail closed: a path that cannot be resolved cannot be cleared
+    if is_agent_scratchpad_path(real):
+        return True  # a link from anywhere into a /tmp/claude-* tree resolves into the fence
     return (deny_key(real) in {deny_key(f) for f in files} or any(deny_path_under(real, d) for d in dirs)
             or _is_home_only_store(real, anchored))
 
