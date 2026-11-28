@@ -376,6 +376,13 @@ def _update_fenced(homes) -> bool:
     return False
 
 
+def update_holds_install() -> bool:
+    """True while an update owns this install: :func:`_update_fenced` over this process's home and the
+    install root, the fence ensure answers ``update_paused`` behind. Read-only, like the fence itself."""
+    from hermes_constants import get_default_hermes_root, get_process_hermes_home
+    return _update_fenced({get_process_hermes_home(), get_default_hermes_root()})
+
+
 def _fenced_verdict(home: Path, timeout: float) -> GatewayDiscovery:
     """What ensure answers while an update owns the install. The update's own drain
     (``pause-for-update``) is a restart's after-turn wait whose owner may hold a turn parked on

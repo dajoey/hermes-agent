@@ -2573,6 +2573,12 @@ def _dispatch_once_locked(
         _kb._log.info("kanban claim pause active (reason=%s, started_at=%s): skipping new claims",
                       pause.get("reason", "unreadable marker"), pause.get("started_at"))
         return result
+    from hermes_cli.gateway_runtime import update_holds_install
+    if update_holds_install():
+        # Every owner a claim would go to answers ``update_paused`` until the update releases the
+        # install, so a claim now could only wait or fail in its worker. Reclaim and promote ran.
+        _kb._log.info("hermes update holds the install: skipping new claims")
+        return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
