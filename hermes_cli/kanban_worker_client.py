@@ -22,6 +22,10 @@ from typing import Optional
 # ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
 # gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
 OWNER_WAIT_S = 180.0
+# While `hermes update` holds the install every owner answers ``update_paused`` (an update can take many
+# minutes), and the owner returns once the update releases it: that wait is bounded by the card's own
+# ``max_runtime_seconds`` from the attempt's start (the dispatcher's bound), or this when it names none.
+UPDATE_WAIT_DEFAULT_S = 7200.0
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 
@@ -41,15 +45,18 @@ class _Claim:
     answered: float  # monotonic time of the owner's last answer
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
+    held: float = 0.0  # monotonic time an update was last seen holding the install (not silence)
+    update_deadline: Optional[float] = None  # wall time past which an update is no longer waited out
 
     def silent_for(self):
-        return time.monotonic() - self.answered
+        return time.monotonic() - max(self.answered, self.held)
 
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
     from hermes_cli.gateway_owner_restart import restartable
+    from hermes_cli.gateway_runtime import update_holds_install
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
@@ -80,7 +87,15 @@ async def run(params, board_db):
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
             if not restartable(exc):
                 raise
-            if claim.silent_for() >= OWNER_WAIT_S:
+            if await asyncio.to_thread(update_holds_install):
+                # The update is alive and answers for the owner, which returns after it.
+                if claim.update_deadline is None:
+                    claim.update_deadline = await asyncio.to_thread(_update_wait_deadline, params, board_db)
+                if time.time() >= claim.update_deadline:
+                    raise GatewayClientError('Kanban owner held by `hermes update` past the card max runtime: '
+                                             f'{exc if isinstance(exc, GatewayClientError) else type(exc).__name__}') from exc
+                claim.held = time.monotonic()
+            elif claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
                 status = getattr(getattr(exc, 'response', None), 'status_code', None)
                 detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
@@ -92,6 +107,24 @@ async def run(params, board_db):
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
         await asyncio.sleep(jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0))
+
+
+def _update_wait_deadline(params, board_db):
+    """Wall time past which an update stops being waited out: the attempt's start plus the card's
+    ``max_runtime_seconds`` (what ``enforce_max_runtime`` measures), else ``UPDATE_WAIT_DEFAULT_S``
+    from now when the board names no bound or cannot be read."""
+    import sqlite3
+    from contextlib import closing
+    try:
+        with closing(sqlite3.connect(Path(board_db).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            row = conn.execute(
+                "SELECT r.started_at, t.max_runtime_seconds FROM task_runs r JOIN tasks t ON t.id = r.task_id "
+                "WHERE r.id = ? AND r.task_id = ?", (params['run_id'], params['task_id'])).fetchone()
+        if row and row[0] is not None and row[1] is not None:
+            return float(row[0]) + float(row[1])
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+        pass
+    return time.time() + UPDATE_WAIT_DEFAULT_S
 
 
 async def _discard(events):

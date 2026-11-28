@@ -20,6 +20,11 @@ _TRANSIENT_OWNER_STATES = frozenset({'draining', 'starting'})
 # stay final.
 _RESTART_CONTROL_REASONS = frozenset({'invalid_control_peer', 'incomplete_control_response',
                                       'invalid_control_response'})
+# An absent owner whose installed unit this client may not start: ensure refuses a unit whose identity
+# can change at start (an ExecStartPre, EnvironmentFiles, ...), but that unit's own supervisor brings
+# the owner back after every restart. A client already waiting for an owner keeps waiting; it never
+# starts the unit itself.
+_SUPERVISED_ABSENCE_REASONS = frozenset({'service_identity_unverified'})
 
 
 def owner_restarting(exc) -> bool:
@@ -35,7 +40,8 @@ def restartable(exc) -> bool:
     if isinstance(exc, GatewayRPCError):
         return str(exc) in OWNER_RESTART_REASONS
     if isinstance(exc, GatewayUnavailableError):
-        return exc.state in _TRANSIENT_OWNER_STATES or exc.reason_code in _RESTART_CONTROL_REASONS
+        return (exc.state in _TRANSIENT_OWNER_STATES or exc.reason_code in _RESTART_CONTROL_REASONS
+                or exc.reason_code in _SUPERVISED_ABSENCE_REASONS)
     return True
 
 
