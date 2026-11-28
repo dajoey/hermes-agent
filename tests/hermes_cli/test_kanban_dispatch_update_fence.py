@@ -60,3 +60,24 @@ def test_a_dispatch_pass_claims_nothing_while_an_update_holds_the_install(board,
     marker.unlink()  # the update released the install
     kbd.dispatch_once(board, spawn_fn=spawn)
     assert spawned == [tid] and _status(board, tid) == "running"
+
+
+def test_a_long_update_hold_is_logged_as_a_warning(board, all_assignees_spawnable, monkeypatch, caplog):
+    """A hung update (or an unreadable marker) would hold claims with only an info line; past
+    UPDATE_HOLD_WARN_SECONDS each held tick warns, naming how long, so the log and board watch see it."""
+    import logging
+    kb.create_task(board, title="waits for the update", assignee="fan")
+    marker = _live_update_marker()
+    clock = [1_000_000.0]
+    monkeypatch.setattr(kbd, "_update_hold_clock", lambda: clock[0])
+    monkeypatch.setattr(kbd, "_UPDATE_HOLD_SINCE", None, raising=False)
+    with caplog.at_level(logging.INFO):
+        kbd.dispatch_once(board, spawn_fn=lambda *a, **k: None)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "update" in r.getMessage()]
+        clock[0] += kbd.UPDATE_HOLD_WARN_SECONDS + 60
+        kbd.dispatch_once(board, spawn_fn=lambda *a, **k: None)
+    warned = [r for r in caplog.records if r.levelno >= logging.WARNING and "hermes update" in r.getMessage()]
+    assert warned and "min" in warned[-1].getMessage()
+    marker.unlink()
+    kbd.dispatch_once(board, spawn_fn=lambda *a, **k: None)
+    assert kbd._UPDATE_HOLD_SINCE is None   # the hold clock resets once the update releases the install

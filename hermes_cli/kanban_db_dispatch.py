@@ -2535,6 +2535,16 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
 # critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
 # lock hold and stall a sibling dispatcher's tick.
+# How long the update fence may hold claims before each held tick warns (a normal update takes minutes).
+UPDATE_HOLD_WARN_SECONDS = 1800
+_UPDATE_HOLD_SINCE = None
+
+
+def _update_hold_clock() -> float:
+    import time as _t
+    return _t.monotonic()
+
+
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -2574,11 +2584,23 @@ def _dispatch_once_locked(
                       pause.get("reason", "unreadable marker"), pause.get("started_at"))
         return result
     from hermes_cli.gateway_runtime import update_holds_install
+    global _UPDATE_HOLD_SINCE
     if update_holds_install():
         # Every owner a claim would go to answers ``update_paused`` until the update releases the
         # install, so a claim now could only wait or fail in its worker. Reclaim and promote ran.
-        _kb._log.info("hermes update holds the install: skipping new claims")
+        now = _update_hold_clock()
+        if _UPDATE_HOLD_SINCE is None:
+            _UPDATE_HOLD_SINCE = now
+        held = now - _UPDATE_HOLD_SINCE
+        if held > UPDATE_HOLD_WARN_SECONDS:
+            # a hung update or an unreadable marker holds every claim: say so loudly, every tick
+            _kb._log.warning("hermes update has held the install for %d min: no new claims until it "
+                             "releases (check the update process and the .hermes-update-in-progress marker)",
+                             int(held // 60))
+        else:
+            _kb._log.info("hermes update holds the install: skipping new claims")
         return result
+    _UPDATE_HOLD_SINCE = None
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
