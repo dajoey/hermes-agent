@@ -2956,7 +2956,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if hold is not None:
             try:
                 claimed = await asyncio.wait_for(asyncio.shield(hold), timeout=VOICE_HOLD_SECONDS)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # The phone never answered. A held transcript may be a phone
                 # command (text/call), so it never reaches the agent unasked.
                 await ws.send_json({
