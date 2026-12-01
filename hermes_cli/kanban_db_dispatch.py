@@ -544,32 +544,100 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[s
     return reaped
 
 
+def _run_bound_interpreter(conn, task_id: str, run_id: int) -> Optional[tuple[int, Any]]:
+    """The owner-side interpreter ``bind_worker_context`` bound to this run: ``(pid, fingerprint)``
+    from the run's newest ``worker_bound`` event, else None. It is the gateway's child in its own
+    session, not the submitter's, so ending the submitter does not reach it."""
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'worker_bound' "
+        "ORDER BY id DESC LIMIT 1", (task_id, run_id)).fetchone()
+    payload = _kb._json_dict(row["payload"]) if row is not None else {}
+    try:
+        pid = int(payload.get("pid") or 0)
+    except (TypeError, ValueError):
+        return None
+    return (pid, payload.get("started_at")) if pid > 0 else None
+
+
+def _group_kill(kill):
+    """``kill`` aimed at the whole process group when ``pid`` leads one (the owner spawns its
+    interpreter with ``start_new_session``), so the turn's own children go with it."""
+    if not hasattr(os, "killpg"):
+        return kill
+
+    def send(pid, sig):
+        try:
+            leads = os.getpgid(int(pid)) == int(pid)
+        except OSError:
+            leads = False
+        if leads:
+            os.killpg(int(pid), sig)  # windows-footgun: ok — guarded by hasattr(os, "killpg")
+        else:
+            kill(pid, sig)
+    return send
+
+
+def _run_processes(conn, row) -> list[tuple[str, int, Any]]:
+    """Every process acting for a closed run: its submitter and its bound interpreter. A bound event
+    with no fingerprint (written before it carried one) proves no identity: it is never signalled."""
+    procs = [("submitter", int(row["worker_pid"]), row["worker_started_at"])]
+    bound = _run_bound_interpreter(conn, row["task_id"], row["id"])
+    if bound is not None and bound[0] != os.getpid() and bound[1] is not None:
+        procs.append(("bound_interpreter", bound[0], bound[1]))
+    return procs
+
+
 def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
     pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
     if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
         return
-    if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
-        return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
-    alive = _worker_alive(pid, fingerprint)
-    termination = None
-    if alive:
+    # The evidence is cleared only once NOTHING acting for the run is alive: a cleared row is never
+    # looked at again, and the bound interpreter keeps acting after its submitter is gone.
+    terminations: dict[str, dict] = {}
+    for role, proc_pid, proc_fingerprint in _run_processes(conn, row):
+        if proc_fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(proc_pid):
+            return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
+        if not _worker_alive(proc_pid, proc_fingerprint):
+            continue
+        kill = signal_fn
+        if kill is None and role == "bound_interpreter" and hasattr(os, "kill"):
+            kill = _group_kill(os.kill)
         termination = _terminate_reclaimed_worker(
-            pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
+            proc_pid, row["claim_lock"], started_at=proc_fingerprint, signal_fn=kill)
         if not termination["terminated"]:
             return  # still alive: try again next tick
+        terminations[role] = termination
     with _kb.write_txn(conn):
         conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
             (row["id"], pid, fingerprint),
         )
-        if alive:
-            _kb._append_event(
-                conn, row["task_id"], "terminal_worker_reaped",
-                {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],
-            )
-    if alive:
+        if terminations:
+            payload = {"pid": pid, "worker_started_at": fingerprint, **terminations.get("submitter", {})}
+            if "bound_interpreter" in terminations:
+                payload["bound_interpreter"] = terminations["bound_interpreter"]
+            _kb._append_event(conn, row["task_id"], "terminal_worker_reaped", payload, run_id=row["id"])
+    if terminations:
         reaped.append(row["task_id"])
+
+
+def previous_run_worker_alive(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when a closed host-local run of ``task_id`` still has a live process: its submitter or
+    its bound interpreter. A replacement run must not start beside it (two runs would act for one
+    card); ``reap_terminal_workers`` ends it after its grace and clears the evidence."""
+    rows = conn.execute(
+        "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL",
+        (task_id,),
+    ).fetchall()
+    host_prefix = _kb._host_prefix()
+    return any(
+        _worker_alive(proc_pid, proc_fingerprint)
+        for row in rows if str(row["claim_lock"] or "").startswith(host_prefix)
+        for _role, proc_pid, proc_fingerprint in _run_processes(conn, row)
+    )
 
 
 def _worker_survived_termination(termination: dict) -> bool:
@@ -1711,6 +1779,8 @@ def check_respawn_guard(
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
     Called per ready/review row before any claim attempt. Priority order:
+    ``"previous_worker_alive"`` (a closed run of the card still has a live
+    submitter or bound interpreter: never start a second run beside it),
     ``"infrastructure_cooldown"`` (latest run is a ``spawn_failed`` the host
     refused — no restart-safe scope — within the cooldown; never counted),
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
@@ -1741,6 +1811,8 @@ def check_respawn_guard(
     ).fetchone()
     if row is None:
         return None
+    if previous_run_worker_alive(conn, task_id):
+        return "previous_worker_alive"
 
     now = int(time.time())
 

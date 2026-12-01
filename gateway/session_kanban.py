@@ -273,18 +273,23 @@ def _watch_submitter(db, run_id):
     """The dispatcher's spawned worker is this attempt's handle: killing it (an operator, a
     timeout, an OOM kill) must end the attempt, as it did when the worker ran the agent itself.
     Exiting hard leaves no ``worker_result``, so the dead-worker sweep books this run's crash.
-    The run row is re-read each tick: the dispatcher records the pid only after its spawn returns."""
+    The run row is re-read each tick: the dispatcher records the pid only after its spawn returns.
+    Once seen, the submitter is kept: the reaper kills it and clears the column in one call, and a
+    cleared column says nothing about the submitter being alive."""
     import os
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
     def watch():
+        seen = None
         with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
             while not _TURNS_DONE.wait(1.0):
                 try:
                     row = conn.execute('SELECT worker_pid, worker_started_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
                 except sqlite3.Error:
-                    continue
-                if row and row[0] and row[0] != os.getpid() and not _worker_alive(row[0], row[1]):
+                    row = None
+                if row and row[0] and row[0] != os.getpid():
+                    seen = (row[0], row[1])
+                if seen is not None and not _worker_alive(*seen):
                     os._exit(1)
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
 
