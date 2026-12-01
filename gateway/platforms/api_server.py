@@ -221,6 +221,8 @@ RESPONSES_AUTO_TRUNCATION_HISTORY_LIMIT = 100
 # any reasonable single utterance, without letting a runaway/malicious
 # stream grow unbounded.
 VOICE_SESSION_MAX_UTTERANCE_BYTES = 15 * 1024 * 1024
+# How long a held turn (turn_start with "hold": "transcript") waits for the phone to claim it.
+VOICE_HOLD_SECONDS = 8.0
 _VOICE_SESSION_WS_PROTOCOL = "hermes-voice-v1"
 
 
@@ -2775,6 +2777,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         audio_buf = bytearray()
         turn_open = False
+        # Optional phone claim (assistant screen): turn_start may carry
+        # "hold": "transcript". The turn then waits after the transcript for
+        # {"type": "turn_resolve", "action": "claim" | "continue"}; claim ends
+        # it with turn_done and no agent run (the phone handled it), continue
+        # runs the agent; no answer in time ends the turn with a hold_timeout
+        # error and no agent run.
+        hold_requested = False
+        hold_future: Optional[asyncio.Future[bool]] = None
         # The turn runs as a task so this loop keeps consuming frames while
         # it works: aiohttp only auto-answers client PING frames (and acts on
         # CLOSE) from inside ws.receive(), so awaiting the turn inline left
@@ -2782,7 +2792,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # client's ping time out.
         turn_task: Optional["asyncio.Task[None]"] = None
 
-        async def _guarded_turn(audio: bytes) -> None:
+        async def _guarded_turn(audio: bytes, hold: Optional[asyncio.Future[bool]] = None) -> None:
             try:
                 await self._run_voice_turn(
                     ws,
@@ -2790,6 +2800,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     session_id=session_id,
                     audio_bytes=audio,
                     tts_available=tts_available,
+                    hold=hold,
                 )
             except asyncio.CancelledError:
                 raise
@@ -2848,6 +2859,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                             continue
                         audio_buf = bytearray()
                         turn_open = True
+                        hold_requested = frame.get("hold") == "transcript"
+                    elif frame_type == "turn_resolve":
+                        # Only meaningful while a held turn waits; anything else is ignored.
+                        if hold_future is not None and not hold_future.done():
+                            hold_future.set_result(frame.get("action") == "claim")
                     elif frame_type == "stop":
                         break
                     elif frame_type == "turn_end":
@@ -2857,7 +2873,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         turn_open = False
                         audio = bytes(audio_buf)
                         audio_buf = bytearray()
-                        turn_task = asyncio.create_task(_guarded_turn(audio))
+                        hold_future = asyncio.get_running_loop().create_future() if hold_requested else None
+                        hold_requested = False
+                        turn_task = asyncio.create_task(_guarded_turn(audio, hold_future))
                 elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
                     break
         finally:
@@ -2897,8 +2915,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_id: str,
         audio_bytes: bytes,
         tts_available: bool,
+        hold: Optional[asyncio.Future[bool]] = None,
     ) -> None:
         """Transcribe, run one agent turn, and stream the reply back.
+
+        ``hold`` is the phone's optional claim (see ``_serve_voice_session``):
+        after the transcript is sent, wait up to ``VOICE_HOLD_SECONDS`` for the
+        phone to say it handled the turn itself.
 
         Mirrors ``_handle_session_chat``'s runtime-selection precedence but
         trimmed to the realtime-voice path's needs (no browser model-lock
@@ -2929,6 +2952,26 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return
 
         await ws.send_json({"type": "transcript", "text": transcript})
+
+        if hold is not None:
+            try:
+                claimed = await asyncio.wait_for(asyncio.shield(hold), timeout=VOICE_HOLD_SECONDS)
+            except asyncio.TimeoutError:
+                # The phone never answered. A held transcript may be a phone
+                # command (text/call), so it never reaches the agent unasked.
+                await ws.send_json({
+                    "type": "error",
+                    "code": "hold_timeout",
+                    "message": "The held turn got no turn_resolve in time; nothing was run.",
+                })
+                await ws.send_json({"type": "turn_done"})
+                return
+            if claimed:
+                await ws.send_json({
+                    "type": "turn_done",
+                    "latency_ms": int((time.monotonic() - turn_started_at) * 1000),
+                })
+                return
 
         session, err = await self._get_existing_session_or_404(session_id)
         if err:
