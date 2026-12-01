@@ -49,11 +49,13 @@ def test_ambiguous_or_other_requests_fall_through(text):
 
 
 class FakeHA:
-    def __init__(self, states, fail_call=False, fail_list=False):
+    def __init__(self, states, fail_call=False, fail_list=False, outcome=None, delay=0.0):
         self.states = states
         self.calls = []
         self.fail_call = fail_call
         self.fail_list = fail_list
+        self.outcome = outcome
+        self.delay = delay
 
     async def list_lights(self):
         if self.fail_list:
@@ -64,6 +66,7 @@ class FakeHA:
         if self.fail_call:
             raise RuntimeError("ha down")
         self.calls.append((service, target))
+        return self.outcome
 
 
 def _light(entity_id, name, area=""):
@@ -142,3 +145,60 @@ async def test_ha_list_failure_for_room_is_spoken():
     ha = FakeHA([], fail_list=True)
     spoken = await try_light_fast_path("turn on the bedroom lights", client=ha)
     assert spoken and "couldn't" in spoken.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,expect", [
+    ("turn all the lights on", "Okay, turning all the lights on."),
+    ("turn off the lights", "Okay, turning all the lights off."),
+    ("turn on the bedroom lights", "Okay, turning the bedroom lights on."),
+])
+async def test_slow_confirm_speaks_turning_line_not_failure(text, expect):
+    ha = FakeHA([_light("light.bedroom", "Bedroom Light")], outcome={"outcome": "accepted"})
+    spoken = await try_light_fast_path(text, client=ha)
+    assert spoken == expect
+
+
+@pytest.mark.asyncio
+async def test_fast_confirm_still_says_are_on():
+    ha = FakeHA([], outcome={"outcome": "confirmed"})
+    assert await try_light_fast_path("lights on", client=ha) == "Okay, all the lights are on."
+
+
+@pytest.mark.asyncio
+async def test_unreachable_names_the_cause():
+    ha = FakeHA([], outcome={"outcome": "unreachable"})
+    spoken = await try_light_fast_path("lights on", client=ha)
+    assert "didn't answer" in spoken and "couldn't" in spoken.lower()
+
+
+@pytest.mark.asyncio
+async def test_http_error_names_the_cause():
+    ha = FakeHA([], outcome={"outcome": "rejected", "status": 500})
+    spoken = await try_light_fast_path("lights on", client=ha)
+    assert "said no" in spoken
+
+
+@pytest.mark.asyncio
+async def test_invalid_target_is_a_failure_line():
+    ha = FakeHA([], fail_call=True)
+    ha.call_light = lambda *a: (_ for _ in ()).throw(ValueError("invalid light target"))
+    spoken = await try_light_fast_path("lights on", client=ha)
+    assert spoken and "couldn't" in spoken.lower()
+
+
+@pytest.mark.asyncio
+async def test_hung_client_is_cut_off_at_the_cap(monkeypatch):
+    """A client that never returns must not hold the voice turn: speak at the cap, as a non-answer."""
+    import asyncio
+    from gateway import voice_smarthome as vs
+    monkeypatch.setattr(vs, "FAST_PATH_WAIT", 0.05)
+
+    class Hung(FakeHA):
+        async def call_light(self, service, target):
+            await asyncio.sleep(5)
+
+    t0 = asyncio.get_running_loop().time()
+    spoken = await try_light_fast_path("lights on", client=Hung([]))
+    assert asyncio.get_running_loop().time() - t0 < 1
+    assert "didn't answer" in spoken

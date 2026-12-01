@@ -8,6 +8,7 @@ through to the voice profile's agent.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import re
@@ -76,9 +77,22 @@ def match_light_command(text: str) -> Optional[LightIntent]:
     return None
 
 
+# A voice turn never waits longer than this for Home Assistant. Many lights change through slow
+# integrations that confirm late; HA keeps applying the change after the wait ends.
+FAST_PATH_WAIT = 4.0
+# Margin on top of the wait, for a client that ignores it; only a misbehaving client reaches it.
+_HARD_CAP_GRACE = 0.25
+
+
 class HAClient(Protocol):
     async def list_lights(self) -> list[dict]: ...
-    async def call_light(self, service: str, target: Any) -> None: ...
+    async def call_light(self, service: str, target: Any) -> Optional[dict]:
+        """Returns ``{"outcome": "confirmed"|"accepted"|"rejected"|"unreachable"}`` (``None`` = confirmed).
+
+        ``accepted``: the request reached Home Assistant, which had not confirmed within the wait.
+        Raises ``ValueError`` for an invalid target.
+        """
+        ...
 
 
 _PLUGIN_MODULE = "_voice_fastpath_ha_tools"
@@ -118,8 +132,8 @@ class PluginHAClient:
     async def list_lights(self) -> list[dict]:
         return await _load_plugin_tools().async_list_lights()
 
-    async def call_light(self, service: str, target: Any) -> None:
-        await _load_plugin_tools().async_call_light(service, target)
+    async def call_light(self, service: str, target: Any) -> Optional[dict]:
+        return await _load_plugin_tools().async_call_light_outcome(service, target, wait=FAST_PATH_WAIT)
 
 
 def _names(state: dict) -> tuple[str, str]:
@@ -141,6 +155,21 @@ def _resolve_room(lights: list[dict], room: str) -> Optional[str]:
 
 
 _COULDNT = "Sorry, I couldn't reach the lights."
+_NO_ANSWER = "Sorry, Home Assistant didn't answer, so I couldn't reach the lights."
+_SAID_NO = "Sorry, Home Assistant said no, so I couldn't change the lights."
+_BAD_TARGET = "Sorry, I couldn't tell which lights you meant."
+
+
+def _spoken_for(outcome: Optional[dict], done: str, doing: str) -> str:
+    """The line for one light call's outcome: *done* ("are on") or *doing* ("turning ... on")."""
+    kind = (outcome or {}).get("outcome", "confirmed")
+    if kind == "confirmed":
+        return done
+    if kind == "accepted":
+        return doing
+    if kind == "rejected":
+        return _SAID_NO
+    return _NO_ANSWER
 
 
 async def try_light_fast_path(text: str, client: Optional[HAClient] = None) -> Optional[str]:
@@ -150,15 +179,24 @@ async def try_light_fast_path(text: str, client: Optional[HAClient] = None) -> O
         return None
     client = client or PluginHAClient()
     state = "on" if intent.service == "turn_on" else "off"
+    cap = FAST_PATH_WAIT + _HARD_CAP_GRACE
     try:
         if intent.room is None:
-            await client.call_light(intent.service, "all")
-            return f"Okay, all the lights are {state}."
-        entity = _resolve_room(await client.list_lights(), intent.room)
+            outcome = await asyncio.wait_for(client.call_light(intent.service, "all"), cap)
+            return _spoken_for(outcome, f"Okay, all the lights are {state}.",
+                               f"Okay, turning all the lights {state}.")
+        entity = _resolve_room(await asyncio.wait_for(client.list_lights(), cap), intent.room)
         if entity is None:
             return None
-        await client.call_light(intent.service, entity)
-        return f"Okay, the {intent.room} lights are {state}."
+        outcome = await asyncio.wait_for(client.call_light(intent.service, entity), cap)
+        return _spoken_for(outcome, f"Okay, the {intent.room} lights are {state}.",
+                           f"Okay, turning the {intent.room} lights {state}.")
+    except TimeoutError:
+        logger.warning("voice light fast path: Home Assistant did not answer within the cap")
+        return _NO_ANSWER
+    except ValueError:
+        logger.warning("voice light fast path: invalid light target", exc_info=True)
+        return _BAD_TARGET
     except Exception:
         logger.warning("voice light fast path failed", exc_info=True)
         return _COULDNT
