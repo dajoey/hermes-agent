@@ -147,7 +147,7 @@ async def test_full_round_trip_text_only(monkeypatch):
 
     monkeypatch.setattr(adapter, "_transcribe_voice_utterance", _fake_transcribe)
 
-    async def _fake_run_agent(*, user_message, conversation_history, session_id, route, session_model):
+    async def _fake_run_agent(*, user_message, conversation_history, session_id, route, session_model, **_kw):
         assert user_message == "hello hermes"
         assert session_id == "voice-session-fixture"
         return {"final_response": "Hello back!"}, {"total_tokens": 12}
@@ -533,3 +533,248 @@ async def test_client_close_mid_turn_cancels_the_turn(monkeypatch):
             await asyncio.wait_for(started.wait(), timeout=2)
             await ws.close()
         await asyncio.wait_for(cancelled.wait(), timeout=3)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: spoken-reply sanitizer, light fast path, turn cap, voice profile
+# ---------------------------------------------------------------------------
+
+import asyncio
+from contextlib import contextmanager
+
+from gateway.platforms import api_server as api_server_mod
+from gateway.voice_spoken import TURN_CAP_MESSAGE
+
+
+async def _one_turn(adapter, *, tts=False):
+    """Drive one scripted turn; return every JSON frame up to turn_done."""
+    frames = []
+    async with TestClient(TestServer(_app(adapter))) as client:
+        async with client.ws_connect(
+            "/api/voice/session?session_id=voice-session-fixture", headers=_auth()
+        ) as ws:
+            frames.append(await ws.receive_json())  # ready
+            await ws.send_json({"type": "turn_start"})
+            await ws.send_bytes(FAKE_AUDIO)
+            await ws.send_json({"type": "turn_end"})
+            while True:
+                msg = await ws.receive(timeout=10)
+                if msg.type == WSMsgType.BINARY:
+                    frames.append({"type": "_binary"})
+                    continue
+                frame = json.loads(msg.data)
+                frames.append(frame)
+                if frame["type"] == "turn_done":
+                    break
+    return frames
+
+
+def _setup(monkeypatch, adapter, transcript="what is the capital of Peru", tts=False):
+    monkeypatch.setattr(adapter, "_voice_session_tts_available", lambda profile: tts)
+
+    async def _stt(profile, audio_bytes):
+        return transcript, None
+
+    monkeypatch.setattr(adapter, "_transcribe_voice_utterance", _stt)
+    # No Home Assistant in unit tests: the fast path sees "not a light command" unless a test says so.
+
+
+@pytest.mark.asyncio
+async def test_reply_is_sanitized_before_response_text_and_tts(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter, tts=True)
+
+    async def _run(**kw):
+        return {"final_response": "**Lima** is the capital.\n\nRouted: nothing to route"}, {}
+
+    spoken = {}
+
+    async def _synth(profile, text):
+        spoken["text"] = text
+        return "audio/mpeg", b"X"
+
+    monkeypatch.setattr(adapter, "_run_agent", _run)
+    monkeypatch.setattr(adapter, "_synthesize_voice_reply", _synth)
+    frames = await _one_turn(adapter)
+    texts = [f["text"] for f in frames if f["type"] == "response_text"]
+    assert texts == ["Lima is the capital."]
+    assert spoken["text"] == "Lima is the capital."
+
+
+@pytest.mark.asyncio
+async def test_light_fast_path_answers_without_the_model(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter, transcript="turn the lights off")
+    calls = []
+
+    class _HA:
+        async def list_lights(self):
+            return []
+
+        async def call_light(self, service, target):
+            calls.append((service, target))
+
+    import gateway.voice_smarthome as sh
+    monkeypatch.setattr(sh, "PluginHAClient", _HA)
+
+    async def _run(**kw):
+        raise AssertionError("the model must not run for a clear light command")
+
+    monkeypatch.setattr(adapter, "_run_agent", _run)
+    frames = await _one_turn(adapter)
+    assert calls == [("turn_off", "all")]
+    assert [f["text"] for f in frames if f["type"] == "response_text"] == ["Okay, all the lights are off."]
+    assert frames[-1]["type"] == "turn_done"
+
+
+@pytest.mark.asyncio
+async def test_unmatched_text_falls_through_to_the_model(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter, transcript="dim the lights a bit")
+    ran = []
+
+    async def _run(**kw):
+        ran.append(kw["user_message"])
+        return {"final_response": "Done."}, {}
+
+    monkeypatch.setattr(adapter, "_run_agent", _run)
+    await _one_turn(adapter)
+    assert ran == ["dim the lights a bit"]
+
+
+class _StubAgent:
+    def __init__(self):
+        self.interrupted = []
+
+    def interrupt(self, message=None):
+        self.interrupted.append(message)
+
+
+@pytest.mark.asyncio
+async def test_turn_past_the_time_cap_is_stopped_and_spoken(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_voice_turn_limits", lambda: (0.3, 4))
+    agent = _StubAgent()
+
+    async def _slow(*, agent_ref=None, **kw):
+        if agent_ref is not None:
+            agent_ref[0] = agent
+        await asyncio.sleep(30)
+        return {"final_response": "too late"}, {}
+
+    monkeypatch.setattr(adapter, "_run_agent", _slow)
+    frames = await _one_turn(adapter)
+    texts = [f["text"] for f in frames if f["type"] == "response_text"]
+    assert texts == [TURN_CAP_MESSAGE]
+    assert agent.interrupted, "the running agent must be interrupted, not left flailing"
+    assert frames[-1]["type"] == "turn_done" and frames[-1]["latency_ms"] < 5000
+
+
+@pytest.mark.asyncio
+async def test_fifth_tool_call_stops_the_turn(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_voice_turn_limits", lambda: (20.0, 4))
+    agent = _StubAgent()
+
+    async def _tools(*, agent_ref=None, tool_start_callback=None, **kw):
+        agent_ref[0] = agent
+        for i in range(10):
+            tool_start_callback(f"c{i}", "ha_list_entities", {})
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(30)
+        return {"final_response": "never"}, {}
+
+    monkeypatch.setattr(adapter, "_run_agent", _tools)
+    frames = await _one_turn(adapter)
+    assert [f["text"] for f in frames if f["type"] == "response_text"] == [TURN_CAP_MESSAGE]
+    assert agent.interrupted
+
+
+@pytest.mark.asyncio
+async def test_four_tool_calls_within_time_finish_normally(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_voice_turn_limits", lambda: (20.0, 4))
+
+    async def _tools(*, agent_ref=None, tool_start_callback=None, **kw):
+        agent_ref[0] = _StubAgent()
+        for i in range(4):
+            tool_start_callback(f"c{i}", "ha_get_state", {})
+        return {"final_response": "All good."}, {}
+
+    monkeypatch.setattr(adapter, "_run_agent", _tools)
+    frames = await _one_turn(adapter)
+    assert [f["text"] for f in frames if f["type"] == "response_text"] == ["All good."]
+
+
+@pytest.mark.asyncio
+async def test_voice_profile_override_runs_the_turn_in_that_profile(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_voice_profile_override", lambda: "voice")
+    entered, ensured, seen = [], [], []
+
+    @contextmanager
+    def _scope(profile):
+        entered.append(profile)
+        yield
+
+    async def _ensure(session_id):
+        ensured.append((session_id, api_server_mod._api_request_profile.get()))
+
+    async def _run(**kw):
+        seen.append(api_server_mod._api_request_profile.get())
+        return {"final_response": "Hi."}, {}
+
+    monkeypatch.setattr(adapter, "_profile_scope", _scope)
+    monkeypatch.setattr(adapter, "_ensure_voice_profile_session", _ensure)
+    monkeypatch.setattr(adapter, "_run_agent", _run)
+    await _one_turn(adapter)
+    assert ensured == [("voice-session-fixture", "voice")]
+    assert seen == ["voice"]
+    assert "voice" in entered
+
+
+@pytest.mark.asyncio
+async def test_no_override_keeps_the_default_profile(monkeypatch):
+    adapter = _adapter()
+    _setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_voice_profile_override", lambda: None)
+    seen = []
+
+    async def _run(**kw):
+        seen.append(api_server_mod._api_request_profile.get())
+        return {"final_response": "Hi."}, {}
+
+    monkeypatch.setattr(adapter, "_run_agent", _run)
+    await _one_turn(adapter)
+    assert seen == [None]
+
+
+def test_voice_profile_override_reads_config_and_requires_a_served_profile(monkeypatch):
+    adapter = _adapter()
+    import hermes_cli.config as cfg_mod
+    import hermes_cli.profiles as prof_mod
+
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda: {"voice": {"profile": "voice"}})
+    monkeypatch.setattr(prof_mod, "profiles_to_serve", lambda multiplex: [("default", None), ("voice", None)])
+    assert APIServerAdapter._voice_profile_override(adapter) == "voice"
+
+    monkeypatch.setattr(prof_mod, "profiles_to_serve", lambda multiplex: [("default", None)])
+    assert APIServerAdapter._voice_profile_override(adapter) is None
+
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda: {"voice": {}})
+    assert APIServerAdapter._voice_profile_override(adapter) is None
+
+
+def test_voice_turn_limits_default_and_config(monkeypatch):
+    adapter = _adapter()
+    import hermes_cli.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "load_config_readonly", lambda: {"voice": {}})
+    assert APIServerAdapter._voice_turn_limits(adapter) == (20.0, 4)
+    monkeypatch.setattr(cfg_mod, "load_config_readonly",
+                        lambda: {"voice": {"turn_timeout_seconds": 12, "max_tool_calls": 2}})
+    assert APIServerAdapter._voice_turn_limits(adapter) == (12.0, 2)

@@ -150,6 +150,7 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.tcp_site import start_tcp_site
+from gateway.voice_spoken import TURN_CAP_MESSAGE, sanitize_spoken_reply
 from persistence import RetiredSessionError, SessionWriteGuarded
 from persistence.conversation.messages import NewMessage, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
@@ -2689,8 +2690,79 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if err:
             raise web.HTTPNotFound(reason=f"Session not found: {session_id}")
 
-        profile = _api_request_profile.get() or "default"
+        # ``voice.profile`` (root config) runs voice turns on that profile -- its model, prompt, tools,
+        # STT/TTS config -- while the text chat keeps the default one. An explicit /p/<profile>/ prefix wins.
+        override = None if _api_request_profile.get() else self._voice_profile_override()
+        if override:
+            token = _api_request_profile.set(override)
+            try:
+                with self._profile_scope(override):
+                    try:
+                        await self._ensure_voice_profile_session(session_id)
+                    except Exception:
+                        logger.exception("voice profile %r session setup failed for %s", override, session_id)
+                        raise web.HTTPServiceUnavailable(reason="voice profile unavailable")
+                    return await self._serve_voice_session(request, session_id, override)
+            finally:
+                _api_request_profile.reset(token)
+        return await self._serve_voice_session(
+            request, session_id, _api_request_profile.get() or "default")
 
+    def _voice_profile_override(self) -> Optional[str]:
+        """The profile voice turns run on (``voice.profile``), or None. Must be a profile this gateway serves."""
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            voice_cfg = (load_config_readonly() or {}).get("voice")
+            name = voice_cfg.get("profile") if isinstance(voice_cfg, dict) else None
+            if not isinstance(name, str) or not name.strip() or name.strip() == "default":
+                return None
+            name = name.strip()
+            from hermes_cli.profiles import profiles_to_serve
+
+            if name not in {n for n, _ in profiles_to_serve(multiplex=True)}:
+                logger.warning("voice.profile %r is not a served profile; using the default", name)
+                return None
+            return name
+        except Exception:
+            logger.warning("voice.profile lookup failed; using the default profile", exc_info=True)
+            return None
+
+    def _voice_turn_limits(self) -> tuple[float, int]:
+        """(wall seconds, tool calls) a voice turn may use before it is stopped."""
+        seconds, tools = 20.0, 4
+        try:
+            from hermes_cli.config import load_config_readonly
+
+            voice_cfg = (load_config_readonly() or {}).get("voice")
+            if isinstance(voice_cfg, dict):
+                seconds = float(voice_cfg.get("turn_timeout_seconds", seconds))
+                tools = int(voice_cfg.get("max_tool_calls", tools))
+        except Exception:
+            pass
+        return max(seconds, 1.0), max(tools, 0)
+
+    async def _ensure_voice_profile_session(self, session_id: str) -> None:
+        """Make sure the voice profile's own store has a row for *session_id* (the chat session's id).
+
+        Chat history lives in the default profile's store and the voice profile cannot read it, so a
+        voice conversation keeps its own history in the voice profile under the same id.
+        """
+        store = self._store_beside(await self._ensure_store_async())
+        if store is None:
+            raise RuntimeError("voice profile session store unavailable")
+        if await store.aio.sessions.get(session_id) is not None:
+            return
+        try:
+            await store.aio.sessions.create_exclusive(
+                session_id, source="api_server", model=None, model_config=None,
+                system_prompt=None, title=None)
+        except SessionExists:
+            pass
+
+    async def _serve_voice_session(
+        self, request: "web.Request", session_id: str, profile: str,
+    ) -> "web.WebSocketResponse":
         ws = web.WebSocketResponse(heartbeat=30.0)
         await ws.prepare(request)
 
@@ -2868,18 +2940,68 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             await ws.send_json({"type": "turn_done"})
             return
 
+        # Clear light commands never reach the model: Home Assistant is called directly.
+        fast_reply = await self._voice_fast_path(transcript)
+        if fast_reply is not None:
+            await self._send_voice_reply(
+                ws, profile=profile, text=fast_reply, tts_available=tts_available,
+                turn_started_at=turn_started_at)
+            return
+
         stored_model = self._stored_session_model(session)
         route = self._resolve_route(stored_model)
         session_model = stored_model if (stored_model and route is None) else None
         history = await self._conversation_history_for_session(session_id)
+        max_seconds, max_tools = self._voice_turn_limits()
+        loop = asyncio.get_running_loop()
+        agent_ref: list = [None]
+        tool_calls = 0
+        over_tools = asyncio.Event()
+
+        def _on_tool_start(*_a, **_k) -> None:
+            # Called from the agent's executor thread.
+            nonlocal tool_calls
+            tool_calls += 1
+            if tool_calls > max_tools:
+                loop.call_soon_threadsafe(over_tools.set)
+
+        run_task = asyncio.ensure_future(self._run_agent(
+            user_message=transcript,
+            conversation_history=history,
+            session_id=session_id,
+            route=route,
+            session_model=session_model,
+            agent_ref=agent_ref,
+            tool_start_callback=_on_tool_start,
+        ))
+        tools_waiter = asyncio.ensure_future(over_tools.wait())
         try:
-            result, _usage = await self._run_agent(
-                user_message=transcript,
-                conversation_history=history,
-                session_id=session_id,
-                route=route,
-                session_model=session_model,
-            )
+            await asyncio.wait({run_task, tools_waiter}, timeout=max_seconds,
+                               return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # The socket closed mid-turn: stop the agent too, not just the await on it.
+            if agent_ref[0] is not None:
+                with suppress(Exception):
+                    agent_ref[0].interrupt("voice session closed")
+            run_task.cancel()
+            raise
+        finally:
+            tools_waiter.cancel()
+        if not run_task.done():
+            logger.warning("voice turn stopped by its cap (session %s, %d tool calls, limit %.0fs/%d)",
+                           session_id, tool_calls, max_seconds, max_tools)
+            agent = agent_ref[0]
+            if agent is not None:
+                with suppress(Exception):
+                    agent.interrupt("voice turn cap reached")
+            run_task.cancel()
+            run_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            await self._send_voice_reply(
+                ws, profile=profile, text=TURN_CAP_MESSAGE, tts_available=tts_available,
+                turn_started_at=turn_started_at)
+            return
+        try:
+            result, _usage = run_task.result()
         except Exception as exc:
             logger.exception("realtime voice turn failed for session %s", session_id)
             await ws.send_json({
@@ -2890,13 +3012,30 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             await ws.send_json({"type": "turn_done"})
             return
 
-        final_response = _resolve_media_to_data_urls(
-            result.get("final_response", "") if isinstance(result, dict) else ""
-        )
-        await ws.send_json({"type": "response_text", "text": final_response})
+        raw_response = result.get("final_response", "") if isinstance(result, dict) else ""
+        await self._send_voice_reply(
+            ws, profile=profile, text=sanitize_spoken_reply(raw_response) or ("Done." if raw_response else ""),
+            tts_available=tts_available, turn_started_at=turn_started_at)
 
-        if tts_available and final_response.strip():
-            audio_clip = await self._synthesize_voice_reply(profile, final_response)
+    async def _voice_fast_path(self, transcript: str) -> Optional[str]:
+        """The spoken line for a clear smart-home command, or None to let the model answer."""
+        from gateway.voice_smarthome import try_light_fast_path
+
+        try:
+            return await try_light_fast_path(transcript)
+        except Exception:
+            logger.exception("voice fast path crashed; falling through to the model")
+            return None
+
+    async def _send_voice_reply(
+        self, ws: "web.WebSocketResponse", *, profile: str, text: str,
+        tts_available: bool, turn_started_at: float,
+    ) -> None:
+        """Send ``response_text``, the audio clip when TTS works, and ``turn_done``."""
+        await ws.send_json({"type": "response_text", "text": text})
+
+        if tts_available and text.strip():
+            audio_clip = await self._synthesize_voice_reply(profile, text)
             if audio_clip:
                 mime_type, clip_bytes = audio_clip
                 await ws.send_json({"type": "response_audio_start", "format": mime_type})
