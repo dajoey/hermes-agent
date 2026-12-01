@@ -2703,6 +2703,47 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         audio_buf = bytearray()
         turn_open = False
+        # The turn runs as a task so this loop keeps consuming frames while
+        # it works: aiohttp only auto-answers client PING frames (and acts on
+        # CLOSE) from inside ws.receive(), so awaiting the turn inline left
+        # the socket unread for the whole agent run and a long turn made the
+        # client's ping time out.
+        turn_task: Optional["asyncio.Task[None]"] = None
+
+        async def _guarded_turn(audio: bytes) -> None:
+            try:
+                await self._run_voice_turn(
+                    ws,
+                    profile=profile,
+                    session_id=session_id,
+                    audio_bytes=audio,
+                    tts_available=tts_available,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("realtime voice turn crashed for session %s", session_id)
+                if not ws.closed:
+                    try:
+                        await ws.send_json({
+                            "type": "error",
+                            "code": "agent_turn_failed",
+                            "message": f"Agent turn failed: {exc}",
+                        })
+                        await ws.send_json({"type": "turn_done"})
+                    except Exception:
+                        pass
+
+        def _turn_running() -> bool:
+            return turn_task is not None and not turn_task.done()
+
+        async def _reject_busy() -> None:
+            await ws.send_json({
+                "type": "error",
+                "code": "turn_in_progress",
+                "message": "A turn is still running; wait for turn_done.",
+            })
+
         try:
             async for msg in ws:
                 if msg.type == web.WSMsgType.BINARY:
@@ -2730,23 +2771,30 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         continue
                     frame_type = frame.get("type")
                     if frame_type == "turn_start":
+                        if _turn_running():
+                            await _reject_busy()
+                            continue
                         audio_buf = bytearray()
                         turn_open = True
                     elif frame_type == "stop":
                         break
                     elif frame_type == "turn_end":
+                        if _turn_running():
+                            await _reject_busy()
+                            continue
                         turn_open = False
-                        await self._run_voice_turn(
-                            ws,
-                            profile=profile,
-                            session_id=session_id,
-                            audio_bytes=bytes(audio_buf),
-                            tts_available=tts_available,
-                        )
+                        audio = bytes(audio_buf)
                         audio_buf = bytearray()
+                        turn_task = asyncio.create_task(_guarded_turn(audio))
                 elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
                     break
         finally:
+            if turn_task is not None and not turn_task.done():
+                turn_task.cancel()
+                try:
+                    await turn_task
+                except BaseException:
+                    pass
             if not ws.closed:
                 await ws.close()
         return ws

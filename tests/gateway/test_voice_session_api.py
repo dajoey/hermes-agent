@@ -44,6 +44,20 @@ def _adapter(*, key=API_KEY, realtime_enabled=True):
         PlatformConfig(enabled=True, extra={"key": key} if key else {})
     )
     adapter._session_db = _SessionDB()
+
+    # The session store moved off ``_session_db``; stub the two lookups the
+    # voice route makes so the fixture session still resolves.
+    async def _get_existing(session_id):
+        row = adapter._session_db.get_session(session_id)
+        if row is None:
+            return None, web.Response(status=404)
+        return row, None
+
+    async def _history(session_id):
+        return []
+
+    adapter._get_existing_session_or_404 = _get_existing
+    adapter._conversation_history_for_session = _history
     adapter._voice_realtime_enabled = lambda: realtime_enabled
     return adapter
 
@@ -408,3 +422,114 @@ async def test_agent_turn_exception_surfaces_as_error_not_a_crash(monkeypatch):
             assert error["code"] == "agent_turn_failed"
             done = await ws.receive_json()
             assert done["type"] == "turn_done"
+
+
+def _slow_turn_adapter(monkeypatch, *, turn_seconds, started=None, cancelled=None):
+    adapter = _adapter()
+    monkeypatch.setattr(adapter, "_voice_session_tts_available", lambda profile: False)
+
+    async def _fake_transcribe(profile, audio_bytes):
+        return "slow request", None
+
+    monkeypatch.setattr(adapter, "_transcribe_voice_utterance", _fake_transcribe)
+
+    async def _slow_agent(**kwargs):
+        import asyncio
+
+        if started is not None:
+            started.set()
+        try:
+            await asyncio.sleep(turn_seconds)
+        except asyncio.CancelledError:
+            if cancelled is not None:
+                cancelled.set()
+            raise
+        return {"final_response": "finally"}, {}
+
+    monkeypatch.setattr(adapter, "_run_agent", _slow_agent)
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_ping_is_answered_while_a_long_turn_is_running(monkeypatch):
+    """The socket must keep being read during a turn, else aiohttp never
+    auto-answers client PING frames and OkHttp drops the connection."""
+    import asyncio
+
+    adapter = _slow_turn_adapter(monkeypatch, turn_seconds=1.5)
+    async with TestClient(TestServer(_app(adapter))) as client:
+        async with client.ws_connect(
+            "/api/voice/session?session_id=voice-session-fixture",
+            headers=_auth(),
+            autoping=False,
+        ) as ws:
+            await ws.receive_json()  # ready
+            await ws.send_json({"type": "turn_start"})
+            await ws.send_bytes(FAKE_AUDIO)
+            await ws.send_json({"type": "turn_end"})
+            await asyncio.sleep(0.3)  # turn is now inside the agent run
+            await ws.ping()
+
+            seen = []
+            while True:
+                msg = await asyncio.wait_for(ws.receive(), timeout=5)
+                if msg.type == WSMsgType.PONG:
+                    seen.append("pong")
+                elif msg.type == WSMsgType.TEXT:
+                    seen.append(json.loads(msg.data)["type"])
+                else:
+                    break
+                if seen and seen[-1] == "turn_done":
+                    break
+            assert "pong" in seen
+            assert seen.index("pong") < seen.index("turn_done")
+
+
+@pytest.mark.asyncio
+async def test_turn_start_during_running_turn_gets_error_frame(monkeypatch):
+    import asyncio
+
+    started = asyncio.Event()
+    adapter = _slow_turn_adapter(monkeypatch, turn_seconds=0.8, started=started)
+    async with TestClient(TestServer(_app(adapter))) as client:
+        async with client.ws_connect(
+            "/api/voice/session?session_id=voice-session-fixture", headers=_auth()
+        ) as ws:
+            await ws.receive_json()  # ready
+            await ws.send_json({"type": "turn_start"})
+            await ws.send_bytes(FAKE_AUDIO)
+            await ws.send_json({"type": "turn_end"})
+            assert (await ws.receive_json())["type"] == "transcript"
+            await asyncio.wait_for(started.wait(), timeout=2)
+
+            await ws.send_json({"type": "turn_start"})
+            err = await ws.receive_json()
+            assert err["type"] == "error"
+            assert err["code"] == "turn_in_progress"
+
+            # The original turn is unharmed and finishes normally.
+            assert (await ws.receive_json())["type"] == "response_text"
+            assert (await ws.receive_json())["type"] == "tts_unavailable"
+            assert (await ws.receive_json())["type"] == "turn_done"
+
+
+@pytest.mark.asyncio
+async def test_client_close_mid_turn_cancels_the_turn(monkeypatch):
+    import asyncio
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    adapter = _slow_turn_adapter(
+        monkeypatch, turn_seconds=30, started=started, cancelled=cancelled
+    )
+    async with TestClient(TestServer(_app(adapter))) as client:
+        async with client.ws_connect(
+            "/api/voice/session?session_id=voice-session-fixture", headers=_auth()
+        ) as ws:
+            await ws.receive_json()  # ready
+            await ws.send_json({"type": "turn_start"})
+            await ws.send_bytes(FAKE_AUDIO)
+            await ws.send_json({"type": "turn_end"})
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await ws.close()
+        await asyncio.wait_for(cancelled.wait(), timeout=3)
