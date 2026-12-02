@@ -1791,9 +1791,12 @@ def check_respawn_guard(
     eventually), then for the ready lane only ``"recent_success"`` (completed run
     within the window, unless a re-queue event arrived after it — a deliberate
     re-run) and ``"active_pr"`` (PR URL in a recent comment; re-spawning risks a
-    duplicate PR — unless a handoff event followed the comment: the named profile
-    must work on that PR). The review lane skips the last two: they are the
-    *inputs* to a review handoff. Stale / dead claim locks are NOT a guard reason
+    duplicate PR — unless an event that says the card has work to do on that PR
+    followed the comment: a handoff to a different profile, a reviewer's
+    changes-requested verdict, a review reopen, or an unblock — a deliberate
+    "run it again", the exemption ``recent_success`` already carries). The
+    review lane skips the last two: they are the *inputs* to a review handoff.
+    Stale / dead claim locks are NOT a guard reason
     — the reclaim passes own those.
 
     ``last_failure_error`` is one column shared by every failure kind, so it
@@ -1884,11 +1887,15 @@ def check_respawn_guard(
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
+    #    Exception: an event AFTER the newest PR comment that says "work on THAT
+    #    PR" — an operator handoff (assigned to a DIFFERENT profile), a
+    #    reviewer's changes_requested, a review reopen, or an unblock (CLI,
+    #    dashboard, the kanban_unblock tool, the board waker, a breaker
+    #    release): an unblock is a deliberate "run it again", the same rule the
+    #    recent_success branch applies above. Each of those says the card has
+    #    work to do on the PR it already has, not a duplicate implementation
+    #    (#111910, t_1a83bc6b). A crash or a reclaim is none of them, so the
+    #    worker that opened the PR is still not re-spawned against it.
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
@@ -1896,7 +1903,8 @@ def check_respawn_guard(
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'unblocked')",
+                cols=", kind, payload", strict=True)):
             return None
         return "active_pr"
 
@@ -1922,12 +1930,17 @@ def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, 
 
 
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
-    """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
+    """Whether an event after the newest PR comment lifts ``active_pr``.
+
+    Only an ``assigned`` event that moves the card to a DIFFERENT profile is
     a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
     --reclaim``), an unassign, or the dispatcher's own
     ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
     the very implementer that opened the PR. Events without ``from`` (written
-    before it was recorded) are not trusted as handoffs — fail closed."""
+    before it was recorded) are not trusted as handoffs — fail closed. The
+    caller's other kinds (``changes_requested``, ``review_reopened``,
+    ``unblocked``) need no payload test: each is a plain statement that the
+    card must run again, the rule ``unblock_task`` documents."""
     if kind != "assigned":
         return True
     data = _kb._json_or(payload, {})

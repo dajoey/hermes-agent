@@ -605,6 +605,71 @@ def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
         assert kbd.check_respawn_guard(conn, done_id) == "recent_success"
 
 
+def test_active_pr_guard_lifts_for_a_card_unblocked_after_the_pr(
+    kanban_home: Path,
+) -> None:
+    """An ``unblocked`` event after the PR comment is a deliberate re-run.
+
+    t_1a83bc6b: a worker opens its PR, parks the card with
+    ``SCHEDULED_UNTIL=`` and ``hermes-board-wake`` unblocks it when the time
+    passes. That unblock is the fleet's "run it again" — the same signal the
+    ``recent_success`` branch already honours — so it must lift ``active_pr``
+    for whoever holds the card. Held, the woken card sat in ``ready`` for the
+    whole 24 h window and no worker ever ran.
+    """
+    pr_comment = "Opened https://github.com/example/repo/pull/44 for review."
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="woken pr park", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+        _backdate_comments(conn, tid)
+        assert kb.block_task(
+            conn, tid, reason="SCHEDULED_UNTIL=2026-12-02T05:20:00+00:00",
+        ) is True
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+        assert kb.unblock_task(conn, tid) is True
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_active_pr_guard_holds_through_a_crash_or_a_reclaim(
+    kanban_home: Path,
+) -> None:
+    """The duplicate-PR protection survives a crash and a reclaim.
+
+    Neither is a handoff and neither is a deliberate re-run: the worker that
+    opened the PR must still not be re-spawned against it.
+    """
+    pr_comment = "Opened https://github.com/example/repo/pull/44 for review."
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="crashed after the pr", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+        _backdate_comments(conn, tid)
+        _now = int(__import__("time").time())
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_runs (task_id, profile, status, outcome, "
+                "started_at, ended_at) VALUES (?, 'dev', 'crashed', 'crashed', ?, ?)",
+                (tid, _now, _now),
+            )
+            conn.execute(
+                "INSERT INTO task_events (task_id, kind, payload, created_at) "
+                "VALUES (?, 'reclaimed', NULL, ?)",
+                (tid, _now),
+            )
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_active_pr_guard_holds_with_nothing_after_the_pr_comment(
+    kanban_home: Path,
+) -> None:
+    """No event after the PR comment is the case ``active_pr`` exists for."""
+    pr_comment = "Opened https://github.com/example/repo/pull/44 for review."
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="pr only", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
 def test_dispatch_json_exposes_suppression_reasons(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
