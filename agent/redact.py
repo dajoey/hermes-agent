@@ -1836,6 +1836,50 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
                                     keep_phone_numbers=keep_phone_numbers)
 
 
+def redact_spill_strict(text: str) -> str:
+    """STRICT redaction for terminal-output spill files.
+
+    A spill is the full-fidelity tee behind the bounded capture window — an internal re-read
+    cache for the model, not a fidelity artifact — so it gets a stricter pass than the model
+    window's command-aware pass: the FULL pattern set regardless of command class, forced past
+    the redaction preference, plus URL-credential redaction (over-masking a spill costs only a
+    command re-run; a raw secret on disk is a leak). The unconditional by-value scrub inside
+    ``redact_sensitive_text`` also runs the ``tool_output.spill_redaction_secret_names``
+    value-source first, so secrets the session never fetched still land in the registry.
+    Callers are fail-closed: on any error they unlink the spill rather than keep it.
+    """
+    try:
+        from agent.redact_vault_values import register_spill_redaction_secret_names
+        register_spill_redaction_secret_names()
+    except Exception:
+        logging.getLogger(__name__).debug("spill value-source registration failed", exc_info=True)
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
+    if not text:
+        return text
+    return redact_sensitive_text(text, force=True, code_file=False, redact_url_credentials=True)
+
+
+def strict_redact_spill_text(text: str, *, max_passes: int = 3) -> str:
+    """Strict spill redaction run to a bounded fixpoint.
+
+    A single strict pass can leave residue on pathological shapes: the ENV assignment pass
+    may consume an adjacent line's opening ``{`` (an ``\\S+`` value run), orphaning a JSON
+    string value that only the NEXT pass's unterminated-JSON pass still recognises.
+    Settlement must not depend on call ordering, so the pass repeats until the text is
+    stable (it converges on the second pass in practice; ``max_passes`` bounds the loop).
+    """
+    current = redact_spill_strict(text)
+    for _ in range(max_passes - 1):
+        nxt = redact_spill_strict(current)
+        if nxt == current:
+            return current
+        current = nxt
+    return current
+
+
 def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool = False,
                              file_read: bool = False, secret_file: bool = False,
                              redact_url_credentials: bool = False, keep_phone_numbers: bool = False) -> str:

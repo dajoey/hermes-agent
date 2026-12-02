@@ -16,6 +16,7 @@ DEFAULT_MAX_LINE_LENGTH = 2000   # file_operations.MAX_LINE_LENGTH
 # Keyed by profile home: the multiplexed gateway serves every profile from one process, so a
 # single slot would hand the launch profile's limits to every other profile.
 _cached_limits: dict[str, dict[str, int]] = {}
+_cached_spill_secret_names: dict[str, list[str]] = {}
 
 
 def _coerce_int(value: Any, default: int, minimum: int) -> int:
@@ -54,9 +55,36 @@ def get_tool_output_limits() -> dict[str, int]:
     return limits
 
 
+def get_spill_redaction_secret_names() -> list[str]:
+    """``tool_output.spill_redaction_secret_names`` — secret NAMES whose values the strict
+    spill-file redaction pass resolves and registers before rewriting a spill (see
+    ``agent.redact_vault_values.register_spill_redaction_secret_names``). Names only, never
+    values: a malformed entry degrades to an empty list and the reader never raises. Cached
+    per profile home like the limits."""
+    key = hermes_home_key()
+    cached = _cached_spill_secret_names.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
+        section = cfg.get("tool_output") if isinstance(cfg, dict) else None
+    except Exception:
+        section = None
+    raw = section.get("spill_redaction_secret_names") if isinstance(section, dict) else None
+    names: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and (name := item.strip()) and name not in names:
+                names.append(name)
+    _cached_spill_secret_names[key] = names
+    return names
+
+
 def _reset_tool_output_limits_cache() -> None:
     """Reset the cached limits — for tests or after config hot-reload."""
     _cached_limits.clear()
+    _cached_spill_secret_names.clear()
 
 
 def get_max_bytes() -> int: return get_tool_output_limits()["max_bytes"]

@@ -180,18 +180,21 @@ def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Opti
 
 def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
     """Spill handle so the model can read the omitted middle instead of
-    re-running. The collector wrote it raw; redact it with the same pass so no
-    secret persists unmasked on disk. On failure drop the handle (and file)."""
+    re-running. The collector already settled the spill through the STRICT
+    pass at close (by-value registry + full pattern set, command-independent);
+    this second pass is defense-in-depth for a file that somehow reached here
+    raw — never weaker than the command-aware window pass. On failure drop the
+    handle (and file)."""
     if not path:
         return []
     try:
-        from agent.redact import redact_terminal_output
+        from agent.redact import strict_redact_spill_text
         from tools.ansi_strip import strip_ansi
         from tools.spill_safety import write_text_exclusive
         raw_spill = Path(path).read_text(encoding="utf-8-sig", errors="replace")
         # lstat-checked unlink + exclusive create: the redacted copy can't
         # be diverted through a symlink planted since the collector's write.
-        write_text_exclusive(Path(path), redact_terminal_output(strip_ansi(raw_spill), command),
+        write_text_exclusive(Path(path), strict_redact_spill_text(strip_ansi(raw_spill)),
                              private=True, overwrite=True, errors="replace")
     except Exception:
         logger.debug("spill redaction failed; dropping spill handle", exc_info=True)
