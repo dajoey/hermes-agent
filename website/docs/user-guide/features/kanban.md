@@ -56,6 +56,14 @@ After publishing, pass `metadata.published_pr` to completion. The first matching
 URL binds the card permanently; retries cannot substitute a green sibling PR.
 CLI `show --json` and `kanban_show` expose the persisted contract.
 
+A contract whose gate can never pass — no `gh` login on the completing host, or a
+repository without required checks — need not wedge the card: on a non-terminal
+card, `hermes kanban edit <task> --completion-contract local-only` demotes the
+persisted contract to `local-only`, records a `contract_demoted` event naming the
+actor, and the card then completes without PR acceptance. Demotion is refused on
+done/archived cards and is the only direction: contracts are declared at creation
+and can never be upgraded through edit.
+
 The shared `complete_task` boundary covers worker tools, CLI, review approval and
 dashboard completion. It reads classic branch protection and active ruleset
 required contexts, paginates exact-head check runs and legacy statuses, then
