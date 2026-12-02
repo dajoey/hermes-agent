@@ -3,8 +3,8 @@
 Scripts referenced below live in this skill's scripts/ directory.
 # PDF & Document Extraction
 
-For DOCX: see the `microsoft-office` skill (create/edit) or use `python-docx` for structured reads.
-For PPTX: see the `microsoft-office` skill (full create/read/edit support).
+For DOCX: use `python-docx` for structured reads and edits (the documents environment in the pdf skill's setup block ships it).
+For PPTX: use `python-pptx` for create/read/edit (same documents environment).
 For PDF manipulation (merge, split, forms, watermarks, creation): see the `pdf` skill.
 This skill covers **text extraction from PDFs and scanned documents**.
 
@@ -206,5 +206,5 @@ No extra dependencies needed — pymupdf covers split, merge, search, and text e
 - marker-pdf is for OCR, scanned docs, equations, complex layouts — install only when needed
 - Both helper scripts accept `--help` for full usage
 - marker-pdf downloads ~2.5GB of models to `~/.cache/huggingface/` on first use
-- For Word docs: python-docx via the microsoft-office skill's `"$PY"` setup block (better than OCR — parses actual structure)
-- For PowerPoint: see the `microsoft-office` skill (uses python-pptx)
+- For Word docs: `python-docx` via the documents-environment setup block in SKILL.md (better than OCR — parses actual structure)
+- For PowerPoint: use `python-pptx` (same documents environment)
