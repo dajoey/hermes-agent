@@ -169,7 +169,8 @@ def kimi_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
 #: GLM-5.3 (#91789), and GLM-5.2 and older keep their own vocabularies on both endpoints.
 ZAI_PAAS_GLM53_EFFORTS: tuple[str, ...] = ("low", "high", "max")
 
-_GLM53_FAMILY_TOKENS: tuple[str, ...] = ("glm-5.3", "glm-5-3", "glm-5p3")
+# GLM-5.4 joins the family: thinking always on, low..max (docs.z.ai/guides/llm/glm-5.4, 2026-12-02).
+_GLM53_FAMILY_TOKENS: tuple[str, ...] = ("glm-5.3", "glm-5-3", "glm-5p3", "glm-5.4", "glm-5-4", "glm-5p4")
 
 
 def zai_plain_paas_glm53_efforts(base_url: Optional[str], model: Optional[str]) -> Optional[tuple[str, ...]]:

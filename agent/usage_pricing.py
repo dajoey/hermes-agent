@@ -287,6 +287,7 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     ("zai-balance", "https://docs.z.ai/guides/overview/pricing", "z.ai-pricing-2026-11-16", {
         "glm-5.3-flash": ("0.15", "0.50", "0.03"),
         "glm-5.3": ("1.40", "4.40", "0.26"),
+        "glm-5.4": ("1.40", "4.40", "0.26"),
     }),
     # Venice.ai inference marketplace, rates from the public rate card
     # (api.venice.ai/api/v1/models pricing, fetched 2026-11-21) cross-checked against

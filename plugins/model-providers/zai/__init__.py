@@ -13,7 +13,8 @@ from providers.base import ProviderProfile
 
 _GLM_VERSION_RE = re.compile(r"^glm-(\d+)(?:\.(\d+))?")
 # Alias spellings seen on relays (Fireworks ``glm-5p2``, ``zai-org-glm-5-2``…).
-_GLM_5_3_TOKENS = ("glm-5.3", "glm-5-3", "glm-5p3")
+# GLM-5.4 behaves as GLM-5.3 on the wire: low..max effort, thinking cannot be disabled (docs.z.ai, 2026-12-02).
+_GLM_5_3_TOKENS = ("glm-5.3", "glm-5-3", "glm-5p3", "glm-5.4", "glm-5-4", "glm-5p4")
 _GLM_5_2_TOKENS = ("glm-5.2", "glm-5-2", "glm-5p2") + _GLM_5_3_TOKENS
 
 
