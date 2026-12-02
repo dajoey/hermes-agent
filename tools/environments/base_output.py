@@ -6,6 +6,7 @@ stdout drain thread used by ``BaseEnvironment._wait_for_process``.
 """
 
 import codecs
+import logging
 import os
 import subprocess
 import threading
@@ -18,6 +19,8 @@ from hermes_constants import get_hermes_home
 from tools.environments.fd_wait import open_fd_waiter
 from tools.tool_output_truncate import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
+
+logger = logging.getLogger(__name__)
 
 # Sentinel capacity for full-fidelity capture: large enough that the collector
 # never evicts, so bounded and unbounded modes share one code path.
@@ -56,10 +59,11 @@ class _BoundedOutputCollector:
         self._spill_fh: IO[str] | None = None
         self._spill_chars = 0
         self._spill_capped = False
+        self._spill_settled = False
 
     def _maybe_spill(self, text: str) -> None:
         """Tee ``text`` to the spill file (opened lazily on first overflow)."""
-        if self._spill_path is None or self._spill_capped:
+        if self._spill_path is None or self._spill_capped or self._spill_settled:
             return
         try:
             if self._spill_fh is None:
@@ -85,16 +89,52 @@ class _BoundedOutputCollector:
             self._spill_capped = True
 
     def close_spill(self) -> str | None:
-        """Close the spill file and return its path if it was used."""
+        """Close the spill, settle it strictly, and return its path if it remains usable.
+
+        The collector tee wrote raw pre-redaction text, and every settlement of the spill —
+        normal/timeout/interrupt finalize, background handoff, exception unwind — goes through
+        here, so this is where the STRICT spill redaction runs: by-value registered secrets
+        (incl. the ``tool_output.spill_redaction_secret_names`` value-source) plus the full
+        pattern set regardless of command class. Fail-closed: any redaction error unlinks the
+        file and returns None — a raw spill never survives settlement. Once settled the tee
+        never re-opens, so a straggler drain write after a handoff join cannot recreate a raw
+        spill after the fact.
+        """
         with self._lock:
+            self._spill_settled = True
             if self._spill_fh is None:
                 return None
+            path = str(self._spill_path)
             try:
                 self._spill_fh.close()
             except OSError:
                 pass
             self._spill_fh = None
-            return str(self._spill_path)
+        return self._settle_spill_strict(path)
+
+    def _settle_spill_strict(self, path: str) -> str | None:
+        """Rewrite the closed spill through the strict redaction pass; unlink on any error."""
+        try:
+            from agent.redact import strict_redact_spill_text
+            from tools.ansi_strip import strip_ansi
+            from tools.spill_safety import write_text_exclusive
+            raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+            # lstat-checked unlink + exclusive create: the redacted copy can't be diverted
+            # through a symlink planted since the collector's write.
+            write_text_exclusive(Path(path), strict_redact_spill_text(strip_ansi(raw)),
+                                 private=True, overwrite=True, errors="replace")
+            return path
+        except Exception:
+            # Fail closed: a spill we cannot prove redacted must not remain on disk.
+            try:
+                logger.debug("spill settlement failed; unlinking %s", path, exc_info=True)
+            except Exception:
+                pass
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
+            return None
 
     @property
     def buffered_chars(self) -> int:
@@ -138,8 +178,10 @@ class _BoundedOutputCollector:
         if not text:
             return
         text_len = len(text)
-        # Spill tee activates at the first overflow, then mirrors every chunk.
-        if self._spill_path is not None and (
+        # Spill tee activates at the first overflow, then mirrors every chunk. A settled spill
+        # never re-opens: settlement happens at close, after which a straggler drain write
+        # must not recreate a raw file.
+        if self._spill_path is not None and not self._spill_settled and (
             self._spill_fh is not None or self._total_chars + text_len > self.max_chars):
             self._maybe_spill(text)
         self._total_chars += text_len

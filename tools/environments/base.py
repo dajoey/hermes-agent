@@ -644,6 +644,12 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 _kill_and_join()
             except Exception:
                 pass  # cleanup is best-effort
+            # Settle the spill before unwinding: nothing downstream redacts a result that
+            # never becomes a return value, so the raw tee must be rewritten (or dropped) here.
+            try:
+                output.close_spill()
+            except Exception:
+                logger.debug("spill settlement on interrupt failed", exc_info=True)
             raise
 
         # The drain thread exits promptly after bash does (~300ms idle check);
@@ -848,6 +854,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 _spawn_and_wait, bound_s, label=f"terminal.wait:{type(self).__name__}", on_timeout=_on_timeout)
         except (KeyboardInterrupt, SystemExit):
             _on_timeout()
+            # The inner wait's own except settled its collector; settle any collector that
+            # exists here too (the exception may have fired before/between those paths).
+            if output_holder:
+                try:
+                    output_holder[0].close_spill()
+                except Exception:
+                    pass
             raise
 
         if bounded.timed_out:
