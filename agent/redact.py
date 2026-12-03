@@ -1859,7 +1859,8 @@ def redact_spill_strict(text: str) -> str:
         text = str(text)
     if not text:
         return text
-    return redact_sensitive_text(text, force=True, code_file=False, redact_url_credentials=True)
+    # ``Bearer <opaque>`` in JSON (Caddy's admin config) has no pattern-set shape; the shared sweep owns it.
+    return sweep_bearer_residue(redact_sensitive_text(text, force=True, code_file=False, redact_url_credentials=True))
 
 
 def strict_redact_spill_text(text: str, *, max_passes: int = 3) -> str:
