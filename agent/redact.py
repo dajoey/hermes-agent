@@ -2150,6 +2150,18 @@ _BEARER_RESIDUE_RE = re.compile(
 )
 
 
+def sweep_bearer_residue(text: str) -> str:
+    """Mask ``Bearer <opaque>`` wherever it sits (HTTP header, JSON array/string, prose-embedded).
+
+    The one owner of the bearer widening rule: ``redact_for_egress`` and ``redact_terminal_output``
+    both call it, so a surface cannot drift from the other (Caddy's admin config carries
+    ``"Authorization":["Bearer <opaque>"]``, a shape no header-line or vendor-prefix pass keys on).
+    """
+    if "earer" in text.lower():  # IGNORECASE regex; the gate must fold case too (#108807)
+        return _BEARER_RESIDUE_RE.sub("Bearer [redacted]", text)
+    return text
+
+
 def redact_for_egress(text: str, *, urls: bool = False, keep_phone_numbers: bool = False) -> str:
     """The one scrub for text leaving the process for a remote reader (chat platforms, A2A peers,
     telemetry). ``redact_sensitive_text(force=True)`` — the only secret-pattern list — plus a bearer
@@ -2166,9 +2178,7 @@ def redact_for_egress(text: str, *, urls: bool = False, keep_phone_numbers: bool
                                      keep_phone_numbers=keep_phone_numbers)
     except Exception:
         return REDACTION_UNAVAILABLE
-    if "earer" in text.lower():  # IGNORECASE regex; the gate must fold case too (#108807)
-        text = _BEARER_RESIDUE_RE.sub("Bearer [redacted]", text)
-    return text
+    return sweep_bearer_residue(text)
 
 
 def redact_terminal_output(output: str, command: str | None = None, *, force: bool = False) -> str:
@@ -2186,6 +2196,12 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     # where {'BRAVE_API_KEY': '…'} leaks, not in source dumps.
     if code_file and (force or _redact_enabled()) and ":" in redacted and "'" in redacted:
         redacted = _redact_python_diagnostic_repr_fields(redacted)
+    # Both modes: a ``Bearer <opaque>`` value inside minified JSON (Caddy's admin config) carries no
+    # vendor prefix, ``NAME=`` or header-line shape, and is not source-code syntax, so the
+    # code_file false-positive guard does not apply to it. Honors the redaction preference like
+    # the passes above; ``force`` overrides it.
+    if force or _redact_enabled():
+        redacted = sweep_bearer_residue(redacted)
     return redacted
 
 
