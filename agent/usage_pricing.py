@@ -302,6 +302,7 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     ("venice", "https://api.venice.ai/api/v1/models", "venice-rate-card-2026-11-21", {
         "claude-sonnet-5": ("2.00", "10.00", "0.20", "2.50"),
         "deepseek-v4-1-flash": ("0.30", "1.20", "0.0075"),
+        "deepseek-v4-1-flash-1017": ("0.30", "1.20", "0.0075"),
         "deepseek-v4-flash-0731": ("0.13", "0.26", "0.028"),
         "deepseek-v4-flash-0731-fast": ("0.35", "0.70", "0.0875"),
         "deepseek-v4-pro-0813": ("1.65", "4.95", "0.165"),
