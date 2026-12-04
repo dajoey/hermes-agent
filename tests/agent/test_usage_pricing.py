@@ -1017,11 +1017,27 @@ def test_venice_cache_heavy_usage_prices_with_observed_cache_rate():
     assert result.amount_usd == expected
 
 
+def test_venice_deepseek_v4_1_flash_1017_prices_like_the_retiring_id():
+    # The -1017 id replaces deepseek-v4-1-flash on Venice at identical rates
+    # (0.30 in / 1.20 out / 0.0075 cache-read per Mtok); no normalizer maps it to
+    # the base id, so it needs its own snapshot row or it estimates as unknown.
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    for model in ("deepseek-v4-1-flash-1017", "deepseek-v4-1-flash"):
+        entry = get_pricing_entry(model, provider="venice", base_url=_VENICE_URL)
+        assert entry is not None, model
+        assert entry.input_cost_per_million == Decimal("0.30"), model
+        assert entry.output_cost_per_million == Decimal("1.20"), model
+        assert entry.cache_read_cost_per_million == Decimal("0.0075"), model
+        result = estimate_usage_cost(model, usage, provider="venice", base_url=_VENICE_URL)
+        assert result.status == "estimated", model
+        assert result.amount_usd == Decimal("1.5075"), model
+
+
 def test_venice_snapshot_covers_every_fleet_model():
     # Every venice model id the hermes ledgers carry must resolve to a snapshot entry,
     # each with a cache-read rate (a rateless class poisons the whole row to unknown).
     fleet_models = (
-        "claude-sonnet-5", "deepseek-v4-1-flash", "deepseek-v4-flash-0731", "deepseek-v4-flash-0731-fast",
+        "claude-sonnet-5", "deepseek-v4-1-flash", "deepseek-v4-1-flash-1017", "deepseek-v4-flash-0731", "deepseek-v4-flash-0731-fast",
         "deepseek-v4-pro-0813", "gemini-3-7-flash", "google-gemma-4-31b-it", "grok-4-6", "kimi-k2-7-code",
         "qwen-3-7-plus", "qwen-3-8-27b", "qwen-3-8-max", "qwen3-235b-a22b-instruct-2507",
         "qwen3-235b-a22b-thinking-2507", "qwen3-5-9b", "qwen3-vl-235b-a22b", "z-ai-glm-5-3",
