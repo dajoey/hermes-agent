@@ -1050,6 +1050,19 @@ def test_venice_xiaomi_mimo_v2_6_flash_prices_the_workhorse_with_a_cache_read_ra
     assert result.amount_usd == Decimal("0.4228")
 
 
+def test_venice_gemma_4_31b_it_cache_read_follows_the_live_rate_card():
+    # Live catalog 2026-12-04: google-gemma-4-31b-it lists cache_input 0.05 (input 0.12 /
+    # output 0.36 unchanged); the 2026-11-21 snapshot carried 0.09, overstating cached reads.
+    entry = get_pricing_entry("google-gemma-4-31b-it", provider="venice", base_url=_VENICE_URL)
+    assert entry is not None
+    assert entry.input_cost_per_million == Decimal("0.12")
+    assert entry.output_cost_per_million == Decimal("0.36")
+    cached = CanonicalUsage(cache_read_tokens=1_000_000)
+    result = estimate_usage_cost("google-gemma-4-31b-it", cached, provider="venice", base_url=_VENICE_URL)
+    assert result.status == "estimated"
+    assert result.amount_usd == Decimal("0.05")
+
+
 def test_venice_snapshot_covers_every_fleet_model():
     # Every venice model id the hermes ledgers carry must resolve to a snapshot entry,
     # each with a cache-read rate (a rateless class poisons the whole row to unknown).
