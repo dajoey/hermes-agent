@@ -37,6 +37,7 @@ minimumReleaseAgeExclude:
   - pele@1.13.0  # the desktop diagram swap was parity-checked on it (math labels need 1.8.0+)
   - cross-spawn@7.1.2  # GHSA-ghv9-86vm-4v8m (CVE-2026-137199, critical): every 7.0.x is below the fix, and 7.1.2 is younger than the 14-day age
   - ws@8.23.1  # the 2026-12-01 secnews node batch (t_d3c276bd, row node-dependency-batch) set the 8.x floor at 8.23.0; 8.23.1 is younger than the 14-day age
+  - dompurify@3.5.1  # GHSA-hrxw-jjj6-2g2j (CVE-2026-144292, high): every 3.4.x is below the 3.5.0 fix, and 3.5.1 is younger than the 14-day age
 
 overrides:
   '@electron/osx-sign>isbinaryfile': 5.0.7
@@ -44,7 +45,7 @@ overrides:
   protobufjs: '^8.7.1'
   brace-expansion: 5.0.12
   cross-spawn: 7.1.2
-  dompurify: 3.4.17
+  dompurify: 3.5.1
   katex: 0.19.0
   ip-address: 10.7.4
   nanoid@^3: 3.3.20
@@ -53,7 +54,7 @@ overrides:
   undici@^6: 6.29.1
   undici@^7: 7.30.1
   postcss: 8.5.29
-  postcss-selector-parser: 7.1.6
+  postcss-selector-parser: 7.1.8
   tar: 7.5.22
   source-map-js: 1.2.2
   yaml: 2.9.1
