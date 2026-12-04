@@ -113,6 +113,23 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
+def kanban_run_budget_seconds(max_runtime_seconds):
+    """The card's own time cap as its worker session's wall-clock run budget (None when it declares none).
+
+    Same column and same reading as the terminal bound in ``bind_worker_context``
+    (``kanban_db_dispatch._worker_terminal_timeout_env``): a positive number of seconds, or nothing at
+    all. A card with no cap (or 0) keeps today's behavior — no budget — so this cannot shorten a card
+    the dispatcher itself would let run unbounded.
+    """
+    if max_runtime_seconds is None or isinstance(max_runtime_seconds, bool):
+        return None
+    try:
+        runtime = int(max_runtime_seconds)
+    except (TypeError, ValueError):
+        return None
+    return runtime if runtime > 0 else None
+
+
 def kanban_launch_policy(task, cwd, config, private=None):
     """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
     dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
@@ -123,6 +140,14 @@ def kanban_launch_policy(task, cwd, config, private=None):
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params[name] = value
+    # The card's declared cap is also the run's wall-clock budget: the 80% wrap-up notice reaches a
+    # worker whose last stretch would otherwise run with no boundary, and an IMPLICIT provider stale
+    # timeout is capped at half the remaining run (upstream #97968). Folded in per session, exactly
+    # like `--run-budget` (session_policy.build_policy), never as a static profile setting: a fixed
+    # value cannot follow a per-card cap and would fire the notice early on a long card.
+    run_budget = kanban_run_budget_seconds(getattr(task, 'max_runtime_seconds', None))
+    if run_budget:
+        params['run_budget'] = run_budget
     policy = build_policy(params, config, private_secrets={} if private is None else private)
     if policy.model is None:
         model, unresolved = task_model(task, config)
