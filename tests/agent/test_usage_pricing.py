@@ -1033,6 +1033,23 @@ def test_venice_deepseek_v4_1_flash_1017_prices_like_the_retiring_id():
         assert result.amount_usd == Decimal("1.5075"), model
 
 
+def test_venice_xiaomi_mimo_v2_6_flash_prices_the_workhorse_with_a_cache_read_rate():
+    # The primary workhorse id (live catalog 2026-12-04: 0.14 in / 0.28 out / 0.0028
+    # cache-read per Mtok, no cache-write class). Unlisted, its calls estimate as unknown.
+    entry = get_pricing_entry("xiaomi-mimo-v2-6-flash", provider="venice", base_url=_VENICE_URL)
+    assert entry is not None
+    assert entry.input_cost_per_million == Decimal("0.14")
+    assert entry.output_cost_per_million == Decimal("0.28")
+    assert entry.cache_read_cost_per_million == Decimal("0.0028")
+    cached = CanonicalUsage(cache_read_tokens=1_000_000)
+    result = estimate_usage_cost("xiaomi-mimo-v2-6-flash", cached, provider="venice", base_url=_VENICE_URL)
+    assert result.status == "estimated"
+    assert result.amount_usd == Decimal("0.0028")
+    mixed = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    result = estimate_usage_cost("xiaomi-mimo-v2-6-flash", mixed, provider="venice", base_url=_VENICE_URL)
+    assert result.amount_usd == Decimal("0.4228")
+
+
 def test_venice_snapshot_covers_every_fleet_model():
     # Every venice model id the hermes ledgers carry must resolve to a snapshot entry,
     # each with a cache-read rate (a rateless class poisons the whole row to unknown).
@@ -1041,7 +1058,7 @@ def test_venice_snapshot_covers_every_fleet_model():
         "deepseek-v4-pro-0813", "gemini-3-7-flash", "google-gemma-4-31b-it", "grok-4-6", "kimi-k2-7-code",
         "qwen-3-7-plus", "qwen-3-8-27b", "qwen-3-8-max", "qwen3-235b-a22b-instruct-2507",
         "qwen3-235b-a22b-thinking-2507", "qwen3-5-9b", "qwen3-vl-235b-a22b", "z-ai-glm-5-3",
-        "z-ai-glm-5-3-flash", "zai-org-glm-5", "zai-org-glm-5-2",
+        "xiaomi-mimo-v2-6-flash", "z-ai-glm-5-3-flash", "zai-org-glm-5", "zai-org-glm-5-2",
     )
     for model in fleet_models:
         entry = get_pricing_entry(model, provider="venice", base_url=_VENICE_URL)
