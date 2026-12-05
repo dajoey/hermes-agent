@@ -38,6 +38,8 @@ minimumReleaseAgeExclude:
   - cross-spawn@7.1.2  # GHSA-ghv9-86vm-4v8m (CVE-2026-137199, critical): every 7.0.x is below the fix, and 7.1.2 is younger than the 14-day age
   - ws@8.23.1  # the 2026-12-01 secnews node batch (t_d3c276bd, row node-dependency-batch) set the 8.x floor at 8.23.0; 8.23.1 is younger than the 14-day age
   - dompurify@3.5.1  # GHSA-hrxw-jjj6-2g2j (CVE-2026-144292, high): every 3.4.x is below the 3.5.0 fix, and 3.5.1 is younger than the 14-day age
+  - domutils@4.1.2  # CVE-2026-145164 / CVE-2026-145165 (DoS, fixed 4.1.0): every 4.0.x and 3.x is below the fix, and 4.1.2 (rel 2026-12-04) is younger than the 14-day age
+  - dom-serializer@3.2.0  # domutils 4.1.2 requires dom-serializer ^3.2.0 (rel 2026-12-03), so the fix cannot resolve without it; pulled by the domutils override above
 
 overrides:
   '@electron/osx-sign>isbinaryfile': 5.0.7
@@ -46,6 +48,7 @@ overrides:
   brace-expansion: 5.0.12
   cross-spawn: 7.1.2
   dompurify: 3.5.1
+  domutils: 4.1.2
   katex: 0.19.0
   ip-address: 10.7.4
   nanoid@^3: 3.3.20
