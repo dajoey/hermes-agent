@@ -55,6 +55,20 @@ _URL_SHAPED_NAME_GLOBS = ("*URL*", "*URI*", "*_DSN*", "*PROXY*", "*DATABASE*", "
 _CANDIDATE_NAME_GLOBS = (
     "*TOKEN*", "*KEY*", "*SECRET*", "*PASS*", "*PWD*", "*AUTH*", "*BEARER*", "*DSN*", "*CRED*",
     "*COOKIE*", "*WEBHOOK*", "*_CLIENT_ID", "*UR[LI]*", "*PROXY*", "*DATABASE*", "*CONN*", "*_HOST*")
+# A credential a command fetched at run time (``GT=$(...)``) has no name to match, so a variable
+# exported after login is also judged by the SHAPE of its value (bash ERE, no forks). Credential
+# shaped is: a known provider prefix; a URL with userinfo; a PEM private key block; or one
+# unbroken run of base64/base64url/hex characters, 20+ long, holding at least 2 digits and 2
+# letters, at most 4 ``-``/``_`` and 2 ``/``, and not starting like a path. Paths, URLs without
+# userinfo, flags, prose and short ids stay ordinary state. Limits: a password with spaces or
+# punctuation outside that alphabet, a credential under 20 characters, and array elements are
+# not recognised by shape (their NAME still is, above); a false positive only moves a harmless
+# variable through the same in-memory channel.
+_VALUE_PREFIXED_ERE = (
+    "^(sk-|pk-|rk-|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|ya29\\.|AIza|AKIA|ASIA|eyJ)"
+    "[-_.=/+[:alnum:]]{12,}$")
+_VALUE_USERPASS_ERE = "^[[:alpha:]][-+.[:alnum:]]*:" + "//" + "[^/@:[:space:]]+:[^/@[:space:]]+@"
+_VALUE_TOKEN_ERE = "^[[:alnum:]_+=/-]{20,}$"
 
 
 def _secret_fd_token(session_id: str) -> str:
@@ -148,7 +162,8 @@ def _any_case(glob: str) -> str:
         else f"[{m[2].upper()}{m[2].lower()}]"), glob)
 
 
-def _secret_handoff_snippet(secret_fd: str, secret_names: Iterable[str], generation: str) -> str:
+def _secret_handoff_snippet(
+        secret_fd: str, secret_names: Iterable[str], generation: str, *, record_login: bool = False) -> str:
     """Dump-subshell lines that send each secret export to fd *secret_fd* and drop it, so the
     ``export -p`` after them never puts the value in the file on disk. Each record is
     ``NAME=<declare -p NAME>\\0`` (bash's own re-readable declaration, so arrays and the
@@ -157,30 +172,54 @@ def _secret_handoff_snippet(secret_fd: str, secret_names: Iterable[str], generat
     the next command will source, reads that line and hands the shell the open file plus that
     dump's declarations only, so the two always come from the same dump.
     A secret is a name the profile's ``.env``/secret sources define or the session ever held
-    (*secret_names*), a credential-shaped name (``_SECRET_SHAPED_NAME_GLOBS``, any case) or a
-    URL-shaped name whose value holds ``user:pass@``. One ``compgen -X`` picks the candidates inside
-    bash and every write is a builtin redirect, so the shell forks nothing per variable: the per-name
-    ``tr`` subshell of #148406 made every command ~25x slower. ``export -n`` also clears a readonly
-    export, which ``unset`` refuses. A failed write still drops the value and withholds the closing
-    record, so the backend keeps nothing from that dump (fail closed: lost, never on disk). IFS /
-    ``set -e`` are pinned: the user's command may have changed either, or shadowed a command name."""
+    (*secret_names*), a credential-shaped name (``_SECRET_SHAPED_NAME_GLOBS``, any case), a
+    URL-shaped name whose value holds userinfo, or any export made after login whose VALUE is
+    credential-shaped (``_VALUE_*_ERE``): a credential a command fetched has no naming convention.
+    *record_login* (the bootstrap) stores the login shell's export names in the ``__hermes_login``
+    shell variable, which every later dump re-appends to the snapshot after ``export -p``; those
+    names were not made by a command, so only their names are judged.
+    One ``compgen -X`` pass picks the name candidates inside bash, the other the rest (kept apart
+    by a ``--`` line), and every write is a builtin redirect, so the shell forks nothing per
+    variable: the per-name ``tr`` subshell of #148406 made every command ~25x slower. ``export -n``
+    also clears a readonly export, which ``unset`` refuses. A failed write still drops the value
+    and withholds the closing record, so the backend keeps nothing from that dump (fail closed:
+    lost, never on disk). IFS / ``set -e`` are pinned: the user's command may have changed either,
+    or shadowed a command name."""
     names = sorted({n for n in secret_names if isinstance(n, str) and _SHELL_ENV_NAME_RE.fullmatch(n)})
     secret = "|".join((*_SECRET_SHAPED_NAME_GLOBS, *names))
     url = "|".join(_URL_SHAPED_NAME_GLOBS)
     candidates = "|".join((*map(_any_case, _CANDIDATE_NAME_GLOBS), *names))
+    record = "__hermes_login=\" ${__hermes_c//$'\\n'/ } \"; " if record_login else ""
     return (
         "builtin set +e; builtin trap '' PIPE; builtin shopt -s extglob; "
         "__hermes_ifs=${IFS-}; IFS=$'\\n'; __hermes_bad=; "
+        f"__hermes_r1='{_VALUE_PREFIXED_ERE}'; __hermes_r2='{_VALUE_USERPASS_ERE}'; __hermes_r3='{_VALUE_TOKEN_ERE}'; "
         f"builtin printf '__hermes_sgen=%s\\n' {generation}; "
-        f"__hermes_c=$(builtin compgen -A export -X '!@({candidates})'); builtin shopt -s nocasematch; "
+        f"__hermes_c=$(builtin compgen -A export -X '!@({candidates})'; builtin printf '%s\\n' --; "
+        f"builtin compgen -A export -X '@({candidates})'); {record}builtin shopt -s nocasematch; __hermes_p=1; "
         "for __hermes_v in $__hermes_c; do "
-        f'case "$__hermes_v" in {secret}) ;; {url}) '
-        'case "${!__hermes_v-}" in *://*:*@*) ;; *) continue ;; esac ;; *) continue ;; esac; '
+        'if [ "$__hermes_v" = -- ]; then __hermes_p=; continue; fi; __hermes_h=; '
+        'if [ -n "$__hermes_p" ]; then '
+        f'case "$__hermes_v" in {secret}) __hermes_h=1 ;; {url}) '
+        'case "${!__hermes_v-}" in *://*:*@*) __hermes_h=1 ;; esac ;; esac; fi; '
+        'if [ -z "$__hermes_h" ]; then '
+        'case " ${__hermes_login-} " in *" $__hermes_v "*) continue ;; esac; '
+        '__hermes_x=${!__hermes_v-}; '
+        'if [[ $__hermes_x =~ $__hermes_r1 || $__hermes_x =~ $__hermes_r2 ]]; then __hermes_h=1; '
+        'elif [[ $__hermes_x == *-----BEGIN*PRIVATE\\ KEY-----* ]]; then __hermes_h=1; '
+        'elif [[ $__hermes_x =~ $__hermes_r3 && $__hermes_x != [/.~]* && $__hermes_x != *//* '
+        '&& $__hermes_x != */*/*/* ]]; then '
+        '__hermes_t=${__hermes_x//[^0-9]/}; __hermes_d=${#__hermes_t}; '
+        '__hermes_t=${__hermes_x//[^[:alpha:]]/}; __hermes_l=${#__hermes_t}; '
+        '__hermes_t=${__hermes_x//[^-_]/}; '
+        '[ "$__hermes_d" -ge 2 ] && [ "$__hermes_l" -ge 2 ] && [ "${#__hermes_t}" -le 4 ] && __hermes_h=1; fi; '
+        '[ -n "$__hermes_h" ] || continue; fi; '
         "{ builtin printf '%s=' \"$__hermes_v\" && builtin declare -p \"$__hermes_v\" && builtin printf '\\0'; } "
         f">&{secret_fd} 2>/dev/null || __hermes_bad=1; "
         'builtin export -n "$__hermes_v"; builtin unset "$__hermes_v" 2>/dev/null; done; '
         f"[ -z \"$__hermes_bad\" ] && builtin printf '\\0' >&{secret_fd} 2>/dev/null; "
-        "IFS=$__hermes_ifs; builtin unset __hermes_v __hermes_c __hermes_ifs __hermes_bad; ")
+        "IFS=$__hermes_ifs; builtin unset __hermes_v __hermes_c __hermes_ifs __hermes_bad __hermes_p __hermes_h "
+        "__hermes_x __hermes_t __hermes_d __hermes_l __hermes_r1 __hermes_r2 __hermes_r3; ")
 
 
 def _secret_restore_lines(restore_fd: str) -> str:
@@ -197,7 +236,7 @@ def _secret_restore_lines(restore_fd: str) -> str:
 
 def _export_dump_excluding_session_vars(
         tmp_path: str, excluded_names: Iterable[str] = (), *, secret_fd: str = "",
-        secret_names: Iterable[str] = (), secret_gen: str = "") -> str:
+        secret_names: Iterable[str] = (), secret_gen: str = "", record_login: bool = False) -> str:
     """Shell snippet dumping ``export -p`` to *tmp_path* minus the per-session bridged vars (see
     ``_SNAPSHOT_EXCLUDED_ENV_REGEX``) and *excluded_names*. The vars are ``unset`` in a subshell
     BEFORE ``export -p``: a line-based ``grep -vE`` is unsafe because bash 3.2 prints a value
@@ -217,7 +256,11 @@ def _export_dump_excluding_session_vars(
     # become shell syntax (valid names stay unquoted by shlex.quote()).
     safe_names = {name for name in excluded_names if isinstance(name, str) and name}
     extra_unset = "".join(f" {shlex.quote(name)}" for name in sorted(safe_names))
-    handoff = _secret_handoff_snippet(secret_fd, secret_names, secret_gen) if secret_fd else ""
+    handoff = (_secret_handoff_snippet(secret_fd, secret_names, secret_gen, record_login=record_login)
+               if secret_fd else "")
+    # The login names ride the snapshot as a plain shell variable, never env: every command would
+    # otherwise pass the list to everything it starts.
+    login = ('[ -n "${__hermes_login+x}" ] && builtin declare -p __hermes_login; ' if secret_fd else "")
     return (
         "{ ( unset ${!HERMES_SESSION_*} ${!HERMES_CRON_AUTO_DELIVER_*} "
         # AI_AGENT / HERMES_AGENT are per-command attribution markers re-exported
@@ -237,7 +280,7 @@ def _export_dump_excluding_session_vars(
         # on ``source`` and an inherited errexit then ends every later command; options are not
         # environment the next command needs, so they stay out of the snapshot.
         "builtin export -n SHELLOPTS BASHOPTS 2>/dev/null; "
-        f"{handoff}export -p; ) || true; }} "
+        f"{handoff}export -p; {login}) || true; }} "
         # ``>|``: the target is mktemp's existing file, which ``set -C`` would refuse with ``>``.
         f">| {tmp_path}")
 
@@ -258,7 +301,7 @@ def _snapshot_bootstrap_script(
     return (
         "umask 077\n"
         f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) || exit 1\n"
-        f"{_export_dump_excluding_session_vars(_SNAP_TMP, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen)}\n"
+        f"{_export_dump_excluding_session_vars(_SNAP_TMP, excluded_names, secret_fd=secret_fd, secret_names=secret_names, secret_gen=secret_gen, record_login=True)}\n"
         "__hermes_fns=$(declare -F | awk '{print $3}' | grep -vE '^_[^_]') || true\n"
         f"[ -n \"$__hermes_fns\" ] && declare -f $__hermes_fns >> {_SNAP_TMP} 2>/dev/null || true\n"
         f"alias -p >> {_SNAP_TMP}\n"
