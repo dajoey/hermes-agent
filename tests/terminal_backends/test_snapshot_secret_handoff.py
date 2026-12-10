@@ -83,6 +83,47 @@ def test_secret_exports_still_carry_to_the_next_command(env):
     assert env.execute('echo "[${CAROL_CLIENT_SECRET-unset}]"')["output"].strip() == "[unset]"
 
 
+def test_credential_shaped_value_under_a_plain_name_stays_off_the_snapshot_file(env):
+    """A credential a command fetched at run time keeps no naming convention (``GT=$(...)``): the
+    snapshot cannot tell it by name, so a credential-shaped VALUE exported after login is kept
+    off the file the same way, and the next command still sees it."""
+    hex40 = os.urandom(20).hex()
+    prefixed = "ghp_" + os.urandom(18).hex()
+    jwt = "eyJ" + os.urandom(9).hex() + "." + os.urandom(9).hex() + "." + os.urandom(9).hex()
+    userpass = "https://svc:" + os.urandom(8).hex() + "@vault.example/path"
+    env.execute(
+        f"export GT={hex40} FETCHED={prefixed} WORKER_VALUE={jwt} WHERE_TO={userpass}")
+    # a second command re-dumps what the first handed off: it must not come back onto the file
+    env.execute("export KEEP_ME=ordinary")
+
+    snapshot = _snapshot_text(env)
+    for value in (hex40, prefixed, jwt, userpass.split(":")[2].split("@")[0]):
+        assert value not in snapshot
+    assert 'KEEP_ME="ordinary"' in snapshot
+    out = env.execute('echo "[$GT][$FETCHED][$WORKER_VALUE][$WHERE_TO]"')["output"].strip()
+    assert out == f"[{hex40}][{prefixed}][{jwt}][{userpass}]"
+    # and it is the same shell variable after the hand-off, exported to the commands it starts
+    assert env.execute("env | grep -c ^GT=")["output"].strip() == "1"
+
+
+def test_ordinary_long_values_stay_on_the_snapshot_file(env, tmp_path, monkeypatch):
+    """The value test is a shape, not "long": paths, URLs, flags, prose and a value the login
+    environment already held are ordinary state and keep persisting."""
+    login_value = os.urandom(20).hex()
+    monkeypatch.setenv("LOGIN_HELD", login_value)
+    login = LocalEnvironment(cwd=str(tmp_path), timeout=30)
+    try:
+        login.execute(
+            f"export WORK_DIR={tmp_path}/a/very/long/directory/name/here PLAIN_URL=https://example.com/a/b/c/d/e/f "
+            "LONG_FLAGS='--some-very-long-flag --another-long-flag-here' PROSE='a sentence with many words in it 123' "
+            "VERSION_TAG=release-candidate-with-a-long-name SHORT=abc123")
+        snapshot = _snapshot_text(login)
+        for kept in ("WORK_DIR=", "PLAIN_URL=", "LONG_FLAGS=", "PROSE=", "VERSION_TAG=", "SHORT=", f'LOGIN_HELD="{login_value}"'):
+            assert kept in snapshot, kept
+    finally:
+        login.cleanup()
+
+
 def test_overlapping_commands_never_mix_one_dump_with_another(env, tmp_path):
     """The next command's ordinary exports and secrets come from the same dump, even when an
     earlier command publishes its file, stalls, and reports its secrets after a later one."""
